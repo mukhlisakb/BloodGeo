@@ -1,12 +1,12 @@
 Package {
     name: "geo_io"
     version: "0.1.0"
-    caps: [.Fs]
+    caps: [.Fs, .Scheduler]
     test_caps: [.Fs, .Env, .Scheduler]
     deps: [
         Dep { name: "geo_core" }
         Dep { name: "geo_numeric" }
-        Dep { name: "geo_raster" }
+        Dep { name: "geo_raster", caps: [.Scheduler] }
         Dep { name: "geo_geometry" }
         Dep { name: "geo_vector" }
         Dep { name: "csv", source: .Blood }

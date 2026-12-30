@@ -10,8 +10,9 @@ pub enum MetadataValue {
 }
 
 /// Default deterministic SipHash key for pure in-memory metadata maps.
-/// Untrusted file parsers in `geo_io` should construct with `Metadata.new_random()`
-/// (which uses OS randomness via `std.sys.Random`) for HashDoS resistance.
+/// Untrusted file parsers in `geo_io` or host applications should generate a random
+/// `std.crypto.SipKey` via `std.sys.Random` and pass it to `Metadata.with_key(key)`
+/// for HashDoS resistance while keeping `geo_core` strictly `caps: []`.
 const DEFAULT_METADATA_SIP_KEY: [u8; 16] = [
     0x42, 0x6c, 0x6f, 0x6f, 0x64, 0x47, 0x65, 0x6f,
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
@@ -29,10 +30,6 @@ pub fn Metadata.new() -> Metadata {
 
 pub fn Metadata.with_key(key: std.crypto.SipKey) -> Metadata {
     Metadata { entries: std.SecureMap.with_key<str, MetadataValue>(key) }
-}
-
-pub fn Metadata.new_random() -> Metadata needs { std.sys.Random } fails { std.sys.IoError } {
-    Metadata { entries: std.SecureMap.new<str, MetadataValue>()? }
 }
 
 pub fn Metadata.len(m: Metadata) -> u64 {

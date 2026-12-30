@@ -1,0 +1,442 @@
+# Reusable read-only build, verification, packaging, and checksum pipeline for BloodGeo.
+#
+# Called by:
+#   - release.yml          (tag pushes and explicit manual releases)
+#   - release-dry-run.yml  (read-only pre-release verification)
+#
+# This workflow intentionally holds ONLY `contents: read` permissions and NEVER
+# creates Git tags or GitHub Releases. Publishing is handled exclusively by the
+# gated final job in `release.yml`.
+name: Release Pipeline (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release or dry-run SemVer tag (e.g. v0.1.0 or v0.1.0-rc.1)"
+        required: true
+        type: string
+      checkout_ref:
+        description: "Exact Git ref or commit SHA to check out and verify"
+        required: true
+        type: string
+      strict_version_check:
+        description: "Require package.blood manifests and CLI VERSION to match the tag version"
+        required: false
+        default: false
+        type: boolean
+      check_existing_release:
+        description: "Fail fast if a GitHub Release already exists for this tag"
+        required: false
+        default: false
+        type: boolean
+      artifact_name:
+        description: "Name of the assembled release bundle artifact to upload"
+        required: true
+        type: string
+    outputs:
+      tag:
+        description: "Validated SemVer tag"
+        value: ${{ jobs.validate.outputs.tag }}
+      version:
+        description: "Version without leading v"
+        value: ${{ jobs.validate.outputs.version }}
+      is_prerelease:
+        description: "Whether the tag is a SemVer prerelease"
+        value: ${{ jobs.validate.outputs.is_prerelease }}
+      artifact_name:
+        description: "Uploaded release bundle artifact name"
+        value: ${{ inputs.artifact_name }}
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.27"
+
+jobs:
+  validate:
+    name: Validate Tag, Manifests & Capabilities
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      base_version: ${{ steps.meta.outputs.base_version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      manifest_version: ${{ steps.meta.outputs.manifest_version }}
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Validate SemVer tag, manifests, toolchain pin & capabilities
+        id: meta
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          STRICT: ${{ inputs.strict_version_check }}
+        run: |
+          set -euo pipefail
+          args=(--tag "$TAG" --blood-version "$BLOOD_VERSION" --github-output "$GITHUB_OUTPUT")
+          if [[ "$STRICT" == "true" ]]; then
+            args+=(--strict-tag-version)
+          fi
+          bash scripts/validate_release_manifests.sh "${args[@]}"
+
+      - name: Fail fast if GitHub Release already exists
+        if: inputs.check_existing_release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "ERROR: GitHub Release '${TAG}' already exists. Refusing to duplicate or overwrite published release assets." >&2
+            exit 1
+          fi
+          echo "OK: no existing GitHub Release found for '${TAG}'"
+
+  verify-and-build:
+    name: Verify, Test, Fuzz, Bench & Build (${{ matrix.name }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64
+            os: ubuntu-24.04
+            blood_host: linux-x86_64
+          - name: macOS arm64
+            os: macos-15
+            blood_host: macos-arm64
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          host="${{ matrix.blood_host }}"
+          archive="blood-${ver}-${host}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null; then
+              sha256sum -c archive.sha256
+            else
+              shasum -a 256 -c archive.sha256
+            fi
+          )
+          install_dir="${HOME}/.blood-ci"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          tar -xzf "${tmp}/${archive}" -C "$install_dir"
+          echo "${install_dir}" >> "$GITHUB_PATH"
+          "${install_dir}/blood" --version
+
+      - name: Blood check, lint, unit/property tests & VM fuzzing
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood test
+          blood test 'geo_io.fuzz: GeoTIFF & LZW decoders never trap on arbitrary bytes' --fuzz 100
+          blood test 'geo_io.fuzz: WKB, WKT, and GeoJSON parsers never trap on arbitrary bytes' --fuzz 100
+
+      - name: Phase 0 PoC workspace regression check (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd poc
+          blood check
+          blood lint
+          blood test
+
+      - name: Build, smoke-test & package bloodgeo CLI binary + benchmarks
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          HOST: ${{ matrix.blood_host }}
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          blood build geo_cli.main -o "dist/bloodgeo"
+          chmod +x "dist/bloodgeo"
+
+          # CLI smoke tests
+          "dist/bloodgeo" --version
+          "dist/bloodgeo" drivers --json
+          "dist/bloodgeo" transform --from 4326 --to 32748 --point 106.8456,-6.2088 --json
+          "dist/bloodgeo" benchmark --json >/dev/null
+
+          # Archive CLI binary (without macOS AppleDouble files)
+          tar -czf "dist/bloodgeo-${TAG}-${HOST}.tar.gz" -C dist bloodgeo
+          rm -f dist/bloodgeo
+
+          # Capture benchmark report (single run)
+          blood bench --samples 5 | tee "dist/bloodgeo-${TAG}-bench-${HOST}.txt"
+
+      - name: Upload platform build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: platform-${{ matrix.blood_host }}-${{ needs.validate.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  differential-validation:
+    name: Differential Validation (NumPy, Shapely/GEOS & PROJ)
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Install Clang and Python differential oracles
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang python3 python3-pip
+          python3 -m pip install --break-system-packages numpy shapely pyproj
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -)
+          install_dir="${HOME}/.blood-ci"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          tar -xzf "${tmp}/${archive}" -C "$install_dir"
+          echo "${install_dir}" >> "$GITHUB_PATH"
+          "${install_dir}/blood" --version
+
+      - name: Run all differential oracle suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/differential/verify_phase1_numpy.py
+          python3 tests/differential/verify_phase2_raster.py
+          python3 tests/differential/verify_phase3a_geos.py
+          python3 tests/differential/verify_phase456_v01.py
+
+  verify-external-consumer:
+    name: External Consumer Package Installation & Resolution
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -)
+          install_dir="${HOME}/.blood-ci"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          tar -xzf "${tmp}/${archive}" -C "$install_dir"
+          echo "${install_dir}" >> "$GITHUB_PATH"
+          "${install_dir}/blood" --version
+
+      - name: Validate clean external Blood project installation & execution
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bash scripts/verify_external_consumer.sh --tag "$TAG"
+
+  package-and-checksums:
+    name: Package All Modules, Source Archive, Checksums & Notes
+    needs:
+      - validate
+      - verify-and-build
+      - differential-validation
+      - verify-external-consumer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Download platform build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: platform-*-${{ needs.validate.outputs.tag }}
+          path: incoming
+
+      - name: Assemble binaries, source archive, per-module archives & SHA256SUMS.txt
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          # 1. Prebuilt CLI binaries & benchmark reports
+          cp "incoming/platform-linux-x86_64-${TAG}/bloodgeo-${TAG}-linux-x86_64.tar.gz" release-assets/
+          cp "incoming/platform-macos-arm64-${TAG}/bloodgeo-${TAG}-macos-arm64.tar.gz" release-assets/
+          cp "incoming/platform-linux-x86_64-${TAG}/bloodgeo-${TAG}-bench-linux-x86_64.txt" release-assets/
+          cp "incoming/platform-macos-arm64-${TAG}/bloodgeo-${TAG}-bench-macos-arm64.txt" release-assets/
+
+          # 2. Clean full-repository source archive via git archive
+          git archive --format=tar.gz --prefix="bloodgeo-${TAG}/" \
+            -o "release-assets/bloodgeo-${TAG}-src.tar.gz" HEAD
+
+          # 3. Clean per-module Blood package archives for every pkg/* module
+          module_count=0
+          for dir in pkg/*/; do
+            name="$(basename "$dir")"
+            echo "Packaging module pkg/${name} -> bloodgeo-${name}-${TAG}.tar.gz"
+            git archive --format=tar.gz --prefix="${name}/" \
+              -o "release-assets/bloodgeo-${name}-${TAG}.tar.gz" "HEAD:pkg/${name}"
+            module_count=$((module_count + 1))
+          done
+          if [[ "$module_count" -lt 9 ]]; then
+            echo "ERROR: expected at least 9 BloodGeo modules under pkg/, packaged ${module_count}" >&2
+            exit 1
+          fi
+
+          # 4. Generate single authoritative SHA256SUMS.txt and self-verify
+          (
+            cd release-assets
+            LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$' | xargs sha256sum > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          echo "=== Release Assets & SHA256SUMS.txt ==="
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          {
+            cat <<EOF
+          ## BloodGeo ${TAG}
+
+          - **Pinned Blood toolchain:** \`${BLOOD_VERSION}\`
+          - **Distribution model:** Native Git-based Blood packages (Blood has no central package registry; GitHub Packages does not support Blood packages).
+
+          ### Install BloodGeo Packages via \`blood pkg\`
+
+          \`\`\`sh
+          # Pure geospatial compute packages (caps: [])
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_core
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_numeric
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_geometry
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_vector
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_crs
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_index
+
+          # Parallel raster & remote sensing packages (compute-only .Scheduler cap, zero host I/O)
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_raster --caps .Scheduler
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_remote --caps .Scheduler
+
+          # Native file format drivers (requires .Fs and transitive .Scheduler for geo_raster)
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_io --caps .Fs,.Scheduler
+          \`\`\`
+
+          > **Note:** If you add only \`geo_remote\` or \`geo_io\` without adding \`geo_raster\` directly, declare the transitive \`Grant\` for \`geo_raster\` (\`caps: [.Scheduler]\`) in your \`package.blood\` (or \`workspace.blood\`) as printed by \`blood pkg add --dry-run\`.
+
+          ### Prebuilt \`bloodgeo\` CLI Binaries
+          - \`bloodgeo-${TAG}-linux-x86_64.tar.gz\`
+          - \`bloodgeo-${TAG}-macos-arm64.tar.gz\`
+
+          ### Source & Per-Module Archives
+          - \`bloodgeo-${TAG}-src.tar.gz\` (complete workspace source archive)
+          EOF
+            for dir in pkg/*/; do
+              name="$(basename "$dir")"
+              echo "- \`bloodgeo-${name}-${TAG}.tar.gz\`"
+            done
+            cat <<EOF
+
+          ### Benchmarks & Verification Checksums
+          - \`bloodgeo-${TAG}-bench-linux-x86_64.txt\`
+          - \`bloodgeo-${TAG}-bench-macos-arm64.txt\`
+          - \`SHA256SUMS.txt\` — verify downloaded assets with:
+            \`\`\`sh
+            sha256sum -c SHA256SUMS.txt --ignore-missing
+            \`\`\`
+          EOF
+          } > release-notes.md
+
+      - name: Upload assembled release bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: |
+            release-assets/*
+            release-notes.md
+          if-no-files-found: error
+          retention-days: 14

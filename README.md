@@ -30,19 +30,19 @@ BloodGeo provides native raster processing, 10-dtype numerical kernels, OGC Simp
 
 ## Packages & Capability Isolation
 
-BloodGeo is organized as modular Blood packages under `pkg/`. All 8 pure computational packages declare `caps: []` and zero `ffi:` blocks, statically preventing accidental host I/O or hidden native C dependencies:
+BloodGeo is organized as modular Blood packages under `pkg/`. Six computational packages declare strictly `caps: []`, while the two parallel raster packages (`geo_raster`, `geo_remote`) declare only compute-only `[.Scheduler]` for `std.tasks.Tasks` parallelism. All 9 `pkg/*` modules declare **zero `ffi:` blocks**, and only `geo_io` and `geo_cli` hold host I/O capabilities:
 
 | Package | Path | Capabilities | Purpose |
 |---|---|---|---|
 | `geo_core` | `pkg/geo_core` | `[]` | `Coord2D/3D/4D` (`@derive(std.SoA)`), `BBox`, `Extent`, `AffineTransform`, `Crs` metadata, `DType`, `NoData`, `ValidityMask`, `TileGrid`, `Metadata` (`SecureMap`), `ExecConfig`, `ParseLimits` |
 | `geo_numeric` | `pkg/geo_numeric` | `[]` | 10-dtype `TypedBuffer`, checked casts & promotion, strided `NdLayout`, `Array2D/3D`, `MaskedArray2D`, zero-alloc kernels, `matmul_f64`, `convolve_3x3_f32`, Welford/Chan stats, histograms, percentiles |
-| `geo_raster` | `pkg/geo_raster` | `[]` | `RasterBand`, `Raster`, band arithmetic, threshold/reclassify, `crop_window`, `clip_to_bbox`, `mask_raster`, `PoolTasks` parallel stats & Nearest/Bilinear resampling |
+| `geo_raster` | `pkg/geo_raster` | `[.Scheduler]` | `RasterBand`, `Raster`, band arithmetic, threshold/reclassify, `crop_window`, `clip_to_bbox`, `mask_raster`, `PoolTasks` parallel stats & Nearest/Bilinear resampling (zero host I/O) |
 | `geo_geometry` | `pkg/geo_geometry` | `[]` | All 8 OGC SF types (XY/XYZ/XYM/XYZM), Shewchuk exact `orient2d`, planar measurements, winding-number PIP, `intersects`/`disjoint`/`within`/`contains`/`equals_exact`, `validate`, `convex_hull` |
 | `geo_vector` | `pkg/geo_vector` | `[]` | `Feature` (SipHash `SecureMap` properties), `LayerSchema`, `FeatureCollection`, bbox & geometry spatial filtering |
 | `geo_crs` | `pkg/geo_crs` | `[]` | `EPSG:4326`, `EPSG:3857`, WGS84 UTM `32601..32660`/`32701..32760` (4th-order Krüger), axis-order `Transformer`, `transform_bbox`, unit conversions, Haversine & WGS84 Vincenty geodesic distance |
 | `geo_index` | `pkg/geo_index` | `[]` | Bulk-loaded flat-arena `StrTree`, dynamic quadratic-split `RTree` (`insert`/`delete`/`update`), exact best-first k-NN, base32 Geohash |
-| `geo_remote` | `pkg/geo_remote` | `[]` | `NDVI`, `NDWI`, `MNDWI`, `NDBI`, `NBR`, `BSI`, `SAVI`, `EVI` and CRS/grid-enforced spectral `detect_index_change` |
-| `geo_io` | `pkg/geo_io` | `[.Fs]` | Driver registry (7 native drivers), bounded codecs (`None`/`PackBits`/`LZW`/`DEFLATE`/`Zstd` + predictor), Classic GeoTIFF 1.1, linear mmap `RasterDataset`, ASCII Grid, WKT, WKB/EWKB, RFC 7946 GeoJSON, spatial CSV |
+| `geo_remote` | `pkg/geo_remote` | `[.Scheduler]` | `NDVI`, `NDWI`, `MNDWI`, `NDBI`, `NBR`, `BSI`, `SAVI`, `EVI` and CRS/grid-enforced spectral `detect_index_change` (zero host I/O) |
+| `geo_io` | `pkg/geo_io` | `[.Fs, .Scheduler]` | Driver registry (7 native drivers), bounded codecs (`None`/`PackBits`/`LZW`/`DEFLATE`/`Zstd` + predictor), Classic GeoTIFF 1.1, linear mmap `RasterDataset`, ASCII Grid, WKT, WKB/EWKB, RFC 7946 GeoJSON, spatial CSV |
 | `geo_cli` | `cli/` | `[.Fs, .Stdio, .Env, .Clock, .Scheduler]` | Standalone `bloodgeo` CLI binary (`~1.2 MiB`) |
 
 ---
@@ -53,26 +53,58 @@ BloodGeo is organized as modular Blood packages under `pkg/`. All 8 pure computa
 - **Blood `0.0.27`** (`blood --version`)
 - **Clang 16+** (Xcode Command Line Tools on macOS, Clang 16+ on Linux)
 
-### Option A: Use BloodGeo as a Library in Your Blood Project
+### Option A: Use BloodGeo as a Library via `blood pkg` (Git-Based Distribution)
 
-Add only the packages your project needs via `blood pkg add`:
+Blood has no central package registry — packages are distributed natively from tagged Git releases (and GitHub Packages does not support native Blood packages). Pin to a published Git tag (for example `v0.1.0` once released; see [RELEASE.md](RELEASE.md)):
 
 ```sh
-# Pure geospatial compute packages (no host capabilities required)
+# Pure geospatial compute packages (caps: [], no capability flags needed)
 blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_core
 blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_numeric
-blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_raster
 blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_geometry
 blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_vector
 blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_crs
 blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_index
-blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_remote
 
-# File format drivers (explicitly grants filesystem capability .Fs)
-blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_io --caps .Fs
+# Parallel raster & remote sensing packages (compute-only .Scheduler capability; zero host I/O)
+blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_raster --caps .Scheduler
+blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_remote --caps .Scheduler
+
+# File format drivers (grants filesystem .Fs + transitive .Scheduler via geo_raster)
+blood pkg add github:mukhlisakb/BloodGeo@v0.1.0 --path pkg/geo_io --caps .Fs,.Scheduler
 ```
 
-### Option B: Build from Source & Install the `bloodgeo` CLI
+> **Installing only `geo_remote` or `geo_io` (without adding `geo_raster` directly):**
+> Blood's capability model requires an explicit `Grant` in your root `package.blood` (or `workspace.blood`) when a transitive dependency requires `.Scheduler`:
+>
+> ```blood
+> grants: [
+>     Grant {
+>         via: ["geo_io", "geo_raster"]
+>         source: .Git { url: "https://github.com/mukhlisakb/BloodGeo.git", path: "pkg/geo_raster" }
+>         caps: [.Scheduler]
+>     }
+> ]
+> ```
+>
+> Run `blood pkg add ... --dry-run` at any time to preview exact `--caps` flags and `Grant` entries.
+
+### Option B: Download Prebuilt `bloodgeo` CLI Binaries (GitHub Releases)
+
+Prebuilt `bloodgeo` binaries (Linux `x86_64` and macOS `arm64`), per-module archives, source archives, and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/mukhlisakb/BloodGeo/releases):
+
+```sh
+ver="v0.1.0"
+host="linux-x86_64" # or "macos-arm64"
+base="https://github.com/mukhlisakb/BloodGeo/releases/download/${ver}"
+curl -fsSLO "${base}/bloodgeo-${ver}-${host}.tar.gz"
+curl -fsSLO "${base}/SHA256SUMS.txt"
+grep "  bloodgeo-${ver}-${host}.tar.gz\$" SHA256SUMS.txt | shasum -a 256 -c -
+tar -xzf "bloodgeo-${ver}-${host}.tar.gz"
+./bloodgeo --version
+```
+
+### Option C: Build from Source
 
 ```sh
 git clone https://github.com/mukhlisakb/BloodGeo.git
@@ -90,7 +122,7 @@ blood build geo_cli.main -o bloodgeo
 
 ### 1. Project Setup (`package.blood`)
 
-Declare your BloodGeo dependencies in your app's `package.blood`. Only `geo_io` requires granting `.Fs`; pure compute packages require no capabilities:
+Running the `blood pkg add` commands above populates your external project's `package.blood` and `package.lock` automatically. A complete manifest looks like:
 
 ```blood
 Package {
@@ -99,15 +131,15 @@ Package {
     entry: "my_gis_app.main"
     caps: [.Fs, .Stdio, .Scheduler]
     deps: [
-        Dep { name: "geo_core" }
-        Dep { name: "geo_numeric" }
-        Dep { name: "geo_raster" }
-        Dep { name: "geo_geometry" }
-        Dep { name: "geo_vector" }
-        Dep { name: "geo_crs" }
-        Dep { name: "geo_index" }
-        Dep { name: "geo_remote" }
-        Dep { name: "geo_io", caps: [.Fs] }
+        Dep { name: "geo_core", source: .Git { url: "https://github.com/mukhlisakb/BloodGeo.git", tag: "v0.1.0", path: "pkg/geo_core" } }
+        Dep { name: "geo_numeric", source: .Git { url: "https://github.com/mukhlisakb/BloodGeo.git", tag: "v0.1.0", path: "pkg/geo_numeric" } }
+        Dep { name: "geo_crs", source: .Git { url: "https://github.com/mukhlisakb/BloodGeo.git", tag: "v0.1.0", path: "pkg/geo_crs" } }
+        Dep { name: "geo_geometry", source: .Git { url: "https://github.com/mukhlisakb/BloodGeo.git", tag: "v0.1.0", path: "pkg/geo_geometry" } }
+        Dep { name: "geo_vector", source: .Git { url: "https://github.com/mukhlisakb/BloodGeo.git", tag: "v0.1.0", path: "pkg/geo_vector" } }
+        Dep { name: "geo_index", source: .Git { url: "https://github.com/mukhlisakb/BloodGeo.git", tag: "v0.1.0", path: "pkg/geo_index" } }
+        Dep { name: "geo_raster", source: .Git { url: "https://github.com/mukhlisakb/BloodGeo.git", tag: "v0.1.0", path: "pkg/geo_raster" }, caps: [.Scheduler] }
+        Dep { name: "geo_remote", source: .Git { url: "https://github.com/mukhlisakb/BloodGeo.git", tag: "v0.1.0", path: "pkg/geo_remote" }, caps: [.Scheduler] }
+        Dep { name: "geo_io", source: .Git { url: "https://github.com/mukhlisakb/BloodGeo.git", tag: "v0.1.0", path: "pkg/geo_io" }, caps: [.Fs, .Scheduler] }
     ]
 }
 ```
@@ -430,6 +462,6 @@ python3 tests/differential/verify_phase456_v01.py
 
 ---
 
-## Contributing
+## Contributing & Releasing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for engineering standards, capability isolation rules, and verification gates.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for engineering standards, capability isolation rules, and verification gates. See [RELEASE.md](RELEASE.md) for the complete release and package distribution runbook.

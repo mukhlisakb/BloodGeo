@@ -17,8 +17,9 @@ This repository uses the **Blood programming language** pinned to **`toolchain: 
    - Use `linear` handles with `defer` cleanup for files, memory maps (`std.ReadMap`), and FFI handles.
    - Never use recursive enum `match move` on large trees/geometries (causes $O(N^2)$ tail cloning); use `Vec` index arenas or explicit `Box<T>`.
 3. **Capability discipline:**
-   - Pure computation packages (`geo_core`, `geo_numeric`, `geo_geometry`, `geo_crs`, `geo_index`, `geo_raster`, `geo_vector`, `geo_remote`, `geo_terrain`, `geo_hydrology`, `geo_analysis`) MUST declare `caps: []` and ZERO `ffi:` blocks.
-   - Only `geo_io`, `drivers/*`, `backends/*`, `bindings/*`, and `cli` may declare host `caps` or `ffi:`.
+   - Pure computation packages (`geo_core`, `geo_numeric`, `geo_geometry`, `geo_crs`, `geo_index`, `geo_vector`, `geo_terrain`, `geo_hydrology`, `geo_analysis`) MUST declare `caps: []` and ZERO `ffi:` blocks.
+   - Parallel compute packages exposing `std.tasks.Tasks` APIs (`geo_raster`, `geo_remote`) MUST declare at most `caps: [.Scheduler]` (compute-only parallelism; ZERO host I/O caps like `.Fs`/`.Net`/`.Env`/`.Random` and ZERO `ffi:` blocks).
+   - Only `geo_io`, `drivers/*`, `backends/*`, `bindings/*`, and `cli` may declare host I/O `caps` or `ffi:`.
 4. **Verification gate (every change):**
    - `blood check` — 0 errors.
    - `blood lint` — 0 findings (no `silent_catch`, `unwired_export`, `silent_try_discard`).

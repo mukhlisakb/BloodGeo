@@ -27,6 +27,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Clang
@@ -53,19 +54,11 @@ jobs:
           echo "${install_dir}" >> "$GITHUB_PATH"
           "${install_dir}/blood" --version
 
-      - name: Verify pure package capability isolation
+      - name: Verify package manifests, toolchain pin & capability isolation
         shell: bash
         run: |
           set -euo pipefail
-          for pkg in geo_core geo_numeric geo_raster geo_geometry geo_vector geo_crs geo_index geo_remote; do
-            manifest="pkg/${pkg}/package.blood"
-            grep -q 'caps: \[\]' "$manifest" || { echo "ERROR: ${manifest} must declare caps: []"; exit 1; }
-            if grep -q 'ffi:' "$manifest"; then
-              echo "ERROR: ${manifest} must not declare ffi:"
-              exit 1
-            fi
-          done
-          echo "OK: all 8 pure packages enforce caps: [] and zero ffi:"
+          bash scripts/validate_release_manifests.sh --tag "v0.0.0-ci" --blood-version "${BLOOD_VERSION}"
 
       - name: Blood typecheck & ownership check
         run: blood check
@@ -96,6 +89,12 @@ jobs:
           blood lint
           blood test
 
+      - name: External consumer package installation & resolution check
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/verify_external_consumer.sh --tag "v0.0.0-ci"
+
   differential:
     name: Differential Validation (NumPy, Shapely/GEOS & PROJ)
     runs-on: ubuntu-24.04
@@ -104,6 +103,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Clang and Python differential oracles

@@ -2,11 +2,11 @@ Package {
     name: "phase3a_diff_runner"
     version: "0.1.0"
     entry: "phase3a_diff_runner.main"
-    caps: [.Fs, .Stdio]
+    caps: [.Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "geo_core" }
         Dep { name: "geo_geometry" }
         Dep { name: "geo_vector" }
-        Dep { name: "geo_io", caps: [.Fs] }
+        Dep { name: "geo_io", caps: [.Fs, .Scheduler] }
     ]
 }

@@ -6,7 +6,7 @@ Package {
     deps: [
         Dep { name: "geo_core" }
         Dep { name: "geo_numeric" }
-        Dep { name: "geo_raster" }
-        Dep { name: "geo_io", caps: [.Fs] }
+        Dep { name: "geo_raster", caps: [.Scheduler] }
+        Dep { name: "geo_io", caps: [.Fs, .Scheduler] }
     ]
 }
