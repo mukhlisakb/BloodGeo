@@ -1,0 +1,14 @@
+Package {
+    name: "bloodgeo_capi"
+    version: "0.1.12"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bloodgeo_*"]
+    }
+    deps: [
+        Dep { name: "geo_core" }
+        Dep { name: "geo_geometry" }
+        Dep { name: "geo_crs" }
+        Dep { name: "geo_index" }
+    ]
+}

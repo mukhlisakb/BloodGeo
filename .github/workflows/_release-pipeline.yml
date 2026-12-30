@@ -53,6 +53,9 @@ permissions:
 
 env:
   BLOOD_VERSION: "0.0.27"
+  # Authoritative comma-separated list of platform hosts built and assembled.
+  # Must match the `verify-and-build` matrix and explicit download steps below.
+  RELEASE_PLATFORMS: "linux-x86_64"
 
 jobs:
   validate:
@@ -87,6 +90,10 @@ jobs:
             args+=(--strict-tag-version)
           fi
           bash scripts/validate_release_manifests.sh "${args[@]}"
+
+      - name: Run release assembly contract regression tests
+        shell: bash
+        run: bash tests/release/test_release_assembly.sh
 
       - name: Fail fast if GitHub Release already exists
         if: inputs.check_existing_release
@@ -185,28 +192,41 @@ jobs:
           COPYFILE_DISABLE: "1"
         run: |
           set -euo pipefail
-          mkdir -p dist
-          blood build geo_cli.main -o "dist/bloodgeo"
-          chmod +x "dist/bloodgeo"
+          stage_dir="dist/${HOST}"
+          mkdir -p "${stage_dir}"
+          blood build geo_cli.main -o "${stage_dir}/bloodgeo"
+          chmod +x "${stage_dir}/bloodgeo"
 
           # CLI smoke tests
-          "dist/bloodgeo" --version
-          "dist/bloodgeo" drivers --json
-          "dist/bloodgeo" transform --from 4326 --to 32748 --point 106.8456,-6.2088 --json
-          "dist/bloodgeo" benchmark --json >/dev/null
+          "${stage_dir}/bloodgeo" --version
+          "${stage_dir}/bloodgeo" drivers --json
+          "${stage_dir}/bloodgeo" transform --from 4326 --to 32748 --point 106.8456,-6.2088 --json
+          "${stage_dir}/bloodgeo" benchmark --json >/dev/null
 
-          # Archive CLI binary (without macOS AppleDouble files)
-          tar -czf "dist/bloodgeo-${TAG}-${HOST}.tar.gz" -C dist bloodgeo
-          rm -f dist/bloodgeo
+          # Archive CLI binary (without macOS AppleDouble files) & record upload-time SHA-256
+          archive="bloodgeo-${TAG}-${HOST}.tar.gz"
+          tar -czf "${stage_dir}/${archive}" -C "${stage_dir}" bloodgeo
+          rm -f "${stage_dir}/bloodgeo"
+          (
+            cd "${stage_dir}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${archive}" > "${archive}.sha256"
+            else
+              shasum -a 256 "${archive}" > "${archive}.sha256"
+            fi
+          )
 
           # Capture benchmark report (single run)
-          blood bench --samples 5 | tee "dist/bloodgeo-${TAG}-bench-${HOST}.txt"
+          blood bench --samples 5 | tee "${stage_dir}/bloodgeo-${TAG}-bench-${HOST}.txt"
 
-      - name: Upload platform build artifacts
+          echo "=== Staged platform artifact (${HOST}) ==="
+          ls -la "${stage_dir}"
+
+      - name: Upload platform build artifact (${{ matrix.blood_host }})
         uses: actions/upload-artifact@v7
         with:
-          name: platform-${{ matrix.blood_host }}-${{ needs.validate.outputs.tag }}
-          path: dist/*
+          name: bloodgeo-platform-${{ matrix.blood_host }}-${{ needs.validate.outputs.tag }}
+          path: dist/${{ matrix.blood_host }}
           if-no-files-found: error
           retention-days: 7
 
@@ -323,116 +343,32 @@ jobs:
           ref: ${{ inputs.checkout_ref }}
           persist-credentials: false
 
-      - name: Download platform build artifacts
+      - name: Download Linux x86-64 platform artifact into explicit directory
         uses: actions/download-artifact@v8
         with:
-          pattern: platform-*-${{ needs.validate.outputs.tag }}
-          path: incoming
+          name: bloodgeo-platform-linux-x86_64-${{ needs.validate.outputs.tag }}
+          path: incoming/linux-x86_64
 
-      - name: Assemble binaries, source archive, per-module archives & SHA256SUMS.txt
-        shell: bash
-        env:
-          TAG: ${{ needs.validate.outputs.tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p release-assets
-
-          # 1. Prebuilt CLI binary & benchmark report (Linux x86-64)
-          cp "incoming/platform-linux-x86_64-${TAG}/bloodgeo-${TAG}-linux-x86_64.tar.gz" release-assets/
-          cp "incoming/platform-linux-x86_64-${TAG}/bloodgeo-${TAG}-bench-linux-x86_64.txt" release-assets/
-
-          # 2. Clean full-repository source archive via git archive
-          git archive --format=tar.gz --prefix="bloodgeo-${TAG}/" \
-            -o "release-assets/bloodgeo-${TAG}-src.tar.gz" HEAD
-
-          # 3. Clean per-module Blood package archives for every pkg/* module
-          module_count=0
-          for dir in pkg/*/; do
-            name="$(basename "$dir")"
-            echo "Packaging module pkg/${name} -> bloodgeo-${name}-${TAG}.tar.gz"
-            git archive --format=tar.gz --prefix="${name}/" \
-              -o "release-assets/bloodgeo-${name}-${TAG}.tar.gz" "HEAD:pkg/${name}"
-            module_count=$((module_count + 1))
-          done
-          if [[ "$module_count" -lt 9 ]]; then
-            echo "ERROR: expected at least 9 BloodGeo modules under pkg/, packaged ${module_count}" >&2
-            exit 1
-          fi
-
-          # 4. Generate single authoritative SHA256SUMS.txt and self-verify
-          (
-            cd release-assets
-            LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$' | xargs sha256sum > SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt
-          )
-          echo "=== Release Assets & SHA256SUMS.txt ==="
-          cat release-assets/SHA256SUMS.txt
-
-      - name: Generate release notes
+      - name: Assemble binaries, source archive, per-module archives, checksums & release notes
         shell: bash
         env:
           TAG: ${{ needs.validate.outputs.tag }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          {
-            cat <<EOF
-          ## BloodGeo ${TAG}
-
-          - **Pinned Blood toolchain:** \`${BLOOD_VERSION}\`
-          - **Distribution model:** Native Git-based Blood packages (Blood has no central package registry; GitHub Packages does not support Blood packages).
-
-          ### Install BloodGeo Packages via \`blood pkg\`
-
-          \`\`\`sh
-          # Pure geospatial compute packages (caps: [])
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_core
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_numeric
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_geometry
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_vector
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_crs
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_index
-
-          # Parallel raster, remote sensing, terrain, hydrology & spatial analytics (compute-only .Scheduler cap, zero host I/O)
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_raster --caps .Scheduler
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_remote --caps .Scheduler
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_terrain --caps .Scheduler
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_hydrology --caps .Scheduler
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_analysis --caps .Scheduler
-
-          # Native file format drivers (requires .Fs and transitive .Scheduler for geo_raster)
-          blood pkg add github:${REPO}@${TAG} --path pkg/geo_io --caps .Fs,.Scheduler
-          \`\`\`
-
-          > **Note:** If you add only \`geo_remote\`, \`geo_terrain\`, \`geo_hydrology\`, \`geo_analysis\`, or \`geo_io\` without adding \`geo_raster\` directly, declare the transitive \`Grant\` for \`geo_raster\` (\`caps: [.Scheduler]\`) in your \`package.blood\` (or \`workspace.blood\`) as printed by \`blood pkg add --dry-run\`.
-
-          ### Prebuilt \`bloodgeo\` CLI Binary
-          - \`bloodgeo-${TAG}-linux-x86_64.tar.gz\`
-
-          ### Source & Per-Module Archives
-          - \`bloodgeo-${TAG}-src.tar.gz\` (complete workspace source archive)
-          EOF
-            for dir in pkg/*/; do
-              name="$(basename "$dir")"
-              echo "- \`bloodgeo-${name}-${TAG}.tar.gz\`"
-            done
-            cat <<EOF
-
-          ### Benchmarks & Verification Checksums
-          - \`bloodgeo-${TAG}-bench-linux-x86_64.txt\`
-          - \`SHA256SUMS.txt\` — verify downloaded assets with:
-            \`\`\`sh
-            sha256sum -c SHA256SUMS.txt --ignore-missing
-            \`\`\`
-          EOF
-          } > release-notes.md
+          bash scripts/assemble_release.sh \
+            --tag "${TAG}" \
+            --platforms "${RELEASE_PLATFORMS}" \
+            --incoming-dir incoming \
+            --output-dir release-bundle \
+            --repo "${REPO}" \
+            --blood-version "${BLOOD_VERSION}" \
+            --git-ref HEAD
 
       - name: Upload assembled release bundle artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.artifact_name }}
-          path: |
-            release-assets/*
-            release-notes.md
+          path: release-bundle
           if-no-files-found: error
           retention-days: 14

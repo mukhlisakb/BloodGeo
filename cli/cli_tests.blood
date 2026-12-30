@@ -79,3 +79,78 @@ test "CLI end-to-end workflow: info, inspect, stats, calc, clip, translate, tran
     assert std.sys.Fs.exists(wkt_out)?
     }
 }
+
+test "Phase 9 CLI extended commands: warp, mosaic, rasterize, polygonize, buffer, intersect, spatial-join, hillshade, slope, contour" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodgeo_cli9_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let dem_path = std.path.join(dir.path(), "dem.tif")
+        let dem2_path = std.path.join(dir.path(), "dem2.tif")
+        let wgs_path = std.path.join(dir.path(), "wgs.tif")
+        let warped_path = std.path.join(dir.path(), "warped.tif")
+        let mos_path = std.path.join(dir.path(), "mosaic.tif")
+        let hs_path = std.path.join(dir.path(), "hillshade.tif")
+        let slp_path = std.path.join(dir.path(), "slope.tif")
+        let cnt_path = std.path.join(dir.path(), "contours.geojson")
+        let poly_a = std.path.join(dir.path(), "poly_a.geojson")
+        let poly_b = std.path.join(dir.path(), "poly_b.geojson")
+        let rast_path = std.path.join(dir.path(), "rasterized.tif")
+        let vec_path = std.path.join(dir.path(), "polygonized.geojson")
+        let buf_path = std.path.join(dir.path(), "buffered.geojson")
+        let int_path = std.path.join(dir.path(), "intersected.geojson")
+        let sj_path = std.path.join(dir.path(), "sjoin.geojson")
+
+        // Create tilted DEM in EPSG:3857 + WGS84 chip
+        let gt = geo_core.AffineTransform.north_up(0.0, 80.0, 10.0, 10.0)?
+        let gt2 = geo_core.AffineTransform.north_up(40.0, 80.0, 10.0, 10.0)?
+        let dem_v = Vec.with_capacity<f32>(64)
+        for _r in 0..8 { for c in 0..8 { dem_v.push((100.0 + 10.0 * c.to_f64()).to_f32()) } }
+        let r_dem = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), geo_raster.RasterBand.from_f32(1, 8, 8, dem_v.clone(), .Float(-9999.0))?)?
+        let r_dem2 = geo_raster.Raster.single_band(gt2, geo_core.Crs.web_mercator(), geo_raster.RasterBand.from_f32(1, 8, 8, move dem_v, .Float(-9999.0))?)?
+        let r_wgs = geo_raster.Raster.single_band(geo_core.AffineTransform.north_up(106.0, -6.0, 0.1, 0.1)?, geo_core.Crs.wgs84(), geo_raster.RasterBand.from_f32(1, 6, 6, Vec.filled<f32>(36, 5.0f32), .Float(-9999.0))?)?
+        let wopts = geo_io.GeoTiffWriteOptions.default()
+        geo_io.write_geotiff(dem_path, r_dem, wopts)?
+        geo_io.write_geotiff(dem2_path, r_dem2, wopts)?
+        geo_io.write_geotiff(wgs_path, r_wgs, wopts)?
+
+        // Create overlapping polygon GeoJSON files
+        let fca = geo_vector.FeatureCollection.new(geo_core.Crs.web_mercator())
+        let fa = geo_vector.Feature.new(.Some(geo_geometry.Geometry.polygon_2d([
+            geo_core.Coord2D { x: 0.0, y: 0.0 }, geo_core.Coord2D { x: 10.0, y: 0.0 },
+            geo_core.Coord2D { x: 10.0, y: 10.0 }, geo_core.Coord2D { x: 0.0, y: 10.0 },
+        ], [])?))
+        fa.set_prop("id_a", .Str("A"))
+        fca.push(move fa)
+        geo_io.write_geojson(poly_a, fca)?
+
+        let fcb = geo_vector.FeatureCollection.new(geo_core.Crs.web_mercator())
+        let fb = geo_vector.Feature.new(.Some(geo_geometry.Geometry.polygon_2d([
+            geo_core.Coord2D { x: 5.0, y: 5.0 }, geo_core.Coord2D { x: 15.0, y: 5.0 },
+            geo_core.Coord2D { x: 15.0, y: 15.0 }, geo_core.Coord2D { x: 5.0, y: 15.0 },
+        ], [])?))
+        fb.set_prop("id_b", .Str("B"))
+        fcb.push(move fb)
+        geo_io.write_geojson(poly_b, fcb)?
+
+        provide { std.tasks.PoolTasks } {
+            assert run_cli(["warp", wgs_path.clone(), warped_path.clone(), "--to", "3857", "--res", "15000", "--json"]) == 0
+            assert run_cli(["mosaic", dem_path.clone(), dem2_path.clone(), "-o", mos_path.clone(), "--rule", "mean", "--json"]) == 0
+            assert run_cli(["rasterize", poly_a.clone(), rast_path.clone(), "--width", "10", "--height", "10", "--bbox", "0,0,10,10", "--burn", "7", "--json"]) == 0
+            assert run_cli(["polygonize", rast_path.clone(), vec_path.clone(), "--json"]) == 0
+            assert run_cli(["buffer", poly_a.clone(), buf_path.clone(), "--distance", "2.0", "--json"]) == 0
+            assert run_cli(["intersect", poly_a.clone(), poly_b.clone(), "-o", int_path.clone(), "--json"]) == 0
+            assert run_cli(["spatial-join", poly_a.clone(), poly_b.clone(), "-o", sj_path.clone(), "--predicate", "overlaps", "--json"]) == 0
+            assert run_cli(["hillshade", dem_path.clone(), hs_path.clone(), "--json"]) == 0
+            assert run_cli(["slope", dem_path.clone(), slp_path.clone(), "--unit", "deg", "--json"]) == 0
+            assert run_cli(["contour", dem_path.clone(), cnt_path.clone(), "--interval", "20", "--json"]) == 0
+        }
+
+        let lim = geo_core.ParseLimits.default()
+        assert geo_io.read_geotiff(warped_path, lim)?.crs.epsg_code() == .Some(3857)
+        assert geo_io.read_geotiff(mos_path, lim)?.width == 12
+        assert geo_io.read_geojson(int_path, lim)?.len() == 1
+        assert geo_io.read_geojson(sj_path, lim)?.len() == 1
+        assert geo_io.read_geojson(cnt_path, lim)?.len() > 5
+    }
+}

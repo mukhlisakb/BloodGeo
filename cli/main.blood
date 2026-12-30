@@ -1102,9 +1102,20 @@ COMMANDS:
   calc          --a <r1> --b <r2> --op <add|sub|mul|div|min|max> -o <out.tif> [--json]
   clip          <in.tif> <out.tif> --bbox <minx,miny,maxx,maxy> [--json]
   translate     <in> <out> [--compression none|packbits|lzw|deflate|zstd] [--tiled] [--json]
+  warp          <in.tif> <out.tif> --to <epsg> --res <size> [--resampling bilinear] [--json]
+  merge         <in1.tif> <in2.tif> ... -o <out.tif> [--rule first|last|mean|min|max] [--json]
+  mosaic        <in1.tif> <in2.tif> ... -o <out.tif> [--rule first|last|mean|min|max] [--json]
+  rasterize     <in.geojson> <out.tif> --width <w> --height <h> --bbox <bb> [--burn 1] [--json]
+  polygonize    <in.tif> <out.geojson> [--json]
   transform     --from <epsg> --to <epsg> (--point <x,y> | --in <geojson> -o <out.geojson>) [--json]
+  buffer        <in.geojson> <out.geojson> --distance <d> [--quad-segs 8] [--json]
+  intersect     <a.geojson> <b.geojson> -o <out.geojson> [--json]
+  spatial-join  <left.geojson> <right.geojson> -o <out.geojson> [--predicate intersects] [--json]
   ndvi          --nir <nir.tif> --red <red.tif> -o <out.tif> [--index ndvi|ndwi|mndwi|ndbi|nbr] [--json]
   change-detect <before.tif> <after.tif> -o <delta.tif> [--classes <cls.tif>] [--threshold 0.2] [--json]
+  hillshade     <dem.tif> <out.tif> [--azimuth 315] [--altitude 45] [--z-factor 1.0] [--json]
+  slope         <dem.tif> <out.tif> [--unit deg|rad|pct] [--z-factor 1.0] [--json]
+  contour       <dem.tif> <out.geojson> --interval <val> [--base 0] [--json]
   drivers       [--json]
   benchmark     [--json]
 
@@ -1135,9 +1146,20 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
             "calc" => cmd_calc(rest)?
             "clip" => cmd_clip(rest)?
             "translate" => cmd_translate(rest)?
+            "warp" => cmd_warp(rest)?
+            "merge" => cmd_mosaic(rest, "merge")?
+            "mosaic" => cmd_mosaic(rest, "mosaic")?
+            "rasterize" => cmd_rasterize(rest)?
+            "polygonize" => cmd_polygonize(rest)?
             "transform" => cmd_transform(rest)?
+            "buffer" => cmd_buffer(rest)?
+            "intersect" => cmd_intersect(rest)?
+            "spatial-join" => cmd_spatial_join(rest)?
             "ndvi" => cmd_ndvi(rest)?
             "change-detect" => cmd_change_detect(rest)?
+            "hillshade" => cmd_hillshade(rest)?
+            "slope" => cmd_slope(rest)?
+            "contour" => cmd_contour(rest)?
             "drivers" => cmd_drivers(rest)?
             "benchmark" => cmd_benchmark(rest)?
             _ => fail CliError.Usage("unknown command '$cmd' (run 'bloodgeo --help')")

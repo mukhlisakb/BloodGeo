@@ -12,6 +12,9 @@ Package {
         Dep { name: "geo_crs" }
         Dep { name: "geo_index" }
         Dep { name: "geo_remote", caps: [.Scheduler] }
+        Dep { name: "geo_terrain", caps: [.Scheduler] }
+        Dep { name: "geo_hydrology", caps: [.Scheduler] }
+        Dep { name: "geo_analysis", caps: [.Scheduler] }
         Dep { name: "geo_io", caps: [.Fs, .Scheduler] }
     ]
 }

@@ -1,0 +1,338 @@
+namespace geo_cli
+
+// ============================================================================
+// Phase 9: Extended CLI Commands (Full 21-Command GDAL/OGR-Class Suite)
+// warp, merge, mosaic, rasterize, polygonize, buffer, intersect, spatial-join,
+// hillshade, slope, contour
+// ============================================================================
+
+priv fn parse_resample_method(s: str) -> geo_raster.ResampleMethod fails { CliError } {
+    match std.text.ascii_lower_str(s) {
+        "nearest" | "nn" => .Nearest
+        "bilinear" => .Bilinear
+        "bicubic" | "cubic" => .Bicubic
+        "spline" | "cubicspline" => .CubicSpline
+        "lanczos" => .Lanczos
+        "average" | "avg" => .Average
+        "mode" => .Mode
+        _ => fail .Usage("unknown --resampling '$s' (expected nearest|bilinear|bicubic|spline|lanczos|average|mode)")
+    }
+}
+
+priv fn parse_mosaic_rule(s: str) -> geo_raster.MosaicRule fails { CliError } {
+    match std.text.ascii_lower_str(s) {
+        "first" => .First
+        "last" => .Last
+        "mean" => .Mean
+        "min" => .Min
+        "max" => .Max
+        _ => fail .Usage("unknown --rule '$s' (expected first|last|mean|min|max)")
+    }
+}
+
+priv fn parse_join_predicate(s: str) -> geo_vector.JoinPredicate fails { CliError } {
+    match std.text.ascii_lower_str(s) {
+        "intersects" => .Intersects
+        "within" => .Within
+        "contains" => .Contains
+        "covers" => .Covers
+        "touches" => .Touches
+        "crosses" => .Crosses
+        "overlaps" => .Overlaps
+        _ => fail .Usage("unknown --predicate '$s'")
+    }
+}
+
+priv fn cmd_warp(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let .Some(to_s) = flag_value(args, "--to") else {
+        fail .Usage("usage: bloodgeo warp <in.tif> <out.tif> --to <epsg> --res <size> [--resampling bilinear] [--json]")
+    }
+    let .Some(res_s) = flag_value(args, "--res") else { fail .Usage("missing --res <pixel_size>") }
+    let method = if flag_value(args, "--resampling") is .Some(ms) { parse_resample_method(ms)? } else { geo_raster.ResampleMethod.Bilinear }
+    let pos = collect_positionals(args, ["--to", "--res", "--resampling"])
+    if pos.len() < 2 { fail .Usage("usage: bloodgeo warp <in.tif> <out.tif> --to <epsg> --res <size> [--resampling bilinear] [--json]") }
+
+    let epsg = parse_u32_arg(to_s, "--to")?
+    let res = parse_f64_arg(res_s, "--res")?
+    let dst_crs = try { geo_crs.crs_from_epsg(epsg)? } catch { e => fail .Runtime("unknown EPSG:$epsg ($e)") }
+    let lim = geo_core.ParseLimits.default()
+    let (_, src) = open_raster_any(pos[0], lim)?
+    let warped = try { geo_raster.warp_raster_auto(src, move dst_crs, res, res, method)? } catch {
+        e => {
+            let _ = e
+            fail .Runtime("warp failed for '${pos[0]}' -> EPSG:$epsg")
+        }
+    }
+    write_raster_any(pos[1], warped, geo_io.GeoTiffWriteOptions.default())?
+    let rep = WriteSummaryJson {
+        command: "warp", output: pos[1].clone(), width: warped.width, height: warped.height,
+        bands: warped.bands.len(), valid_pixels: warped.width * warped.height, nodata_pixels: 0,
+    }
+    if json_mode { println_out(std.json.encode(rep))? }
+    else { println_out("Warped ${pos[0]} -> ${rep.output} (EPSG:$epsg, ${rep.width} x ${rep.height})")? }
+}
+
+priv fn cmd_mosaic(args: [str], cmd_name: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let .Some(out_path) = flag_value_two(args, "-o", "--output") else {
+        fail .Usage("usage: bloodgeo $cmd_name <in1.tif> <in2.tif> [...] -o <out.tif> [--rule first|last|mean|min|max] [--json]")
+    }
+    let rule = if flag_value(args, "--rule") is .Some(rs) { parse_mosaic_rule(rs)? } else { geo_raster.MosaicRule.First }
+    let pos = collect_positionals(args, ["-o", "--output", "--rule"])
+    if pos.len() < 2 { fail .Usage("need at least 2 input rasters for $cmd_name") }
+
+    let lim = geo_core.ParseLimits.default()
+    let rasters = Vec.with_capacity<geo_raster.Raster>(pos.len())
+    for i in 0..pos.len() {
+        let (_, r) = open_raster_any(pos[i], lim)?
+        rasters.push(move r)
+    }
+    let out_r = try { geo_raster.mosaic_rasters(rasters.view_of(), rule)? } catch {
+        e => fail .Runtime("$cmd_name failed: $e")
+    }
+    write_raster_any(out_path, out_r, geo_io.GeoTiffWriteOptions.default())?
+    let rep = WriteSummaryJson {
+        command: cmd_name.clone(), output: out_path.clone(), width: out_r.width, height: out_r.height,
+        bands: out_r.bands.len(), valid_pixels: out_r.width * out_r.height, nodata_pixels: 0,
+    }
+    if json_mode { println_out(std.json.encode(rep))? }
+    else { println_out("Composited ${pos.len()} rasters -> ${rep.output} (${rep.width} x ${rep.height})")? }
+}
+
+priv fn cmd_rasterize(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let .Some(ws) = flag_value(args, "--width") else { fail .Usage("usage: bloodgeo rasterize <in.geojson> <out.tif> --width <w> --height <h> --bbox <minx,miny,maxx,maxy> [--burn 1.0] [--json]") }
+    let .Some(hs) = flag_value(args, "--height") else { fail .Usage("missing --height") }
+    let .Some(bbs) = flag_value(args, "--bbox") else { fail .Usage("missing --bbox") }
+    let burn_val = if flag_value(args, "--burn") is .Some(bs) { parse_f64_arg(bs, "--burn")? } else { 1.0 }
+    let pos = collect_positionals(args, ["--width", "--height", "--bbox", "--burn"])
+    if pos.len() < 2 { fail .Usage("missing <in.geojson> <out.tif>") }
+
+    let w = parse_u32_arg(ws, "--width")?.to_u64()
+    let h = parse_u32_arg(hs, "--height")?.to_u64()
+    let bb = parse_bbox_arg(bbs)?
+    let lim = geo_core.ParseLimits.default()
+    let fc = try { geo_io.read_geojson(pos[0], lim)? } catch { e => fail .Runtime("failed reading '${pos[0]}': $e") }
+
+    let polys = Vec.new<geo_geometry.Polygon>()
+    let burns = Vec.new<f64>()
+    for i in 0..fc.features.len() {
+        match fc.features[i].geometry {
+            .Some(.Polygon(p)) => { polys.push(p.clone()); burns.push(burn_val) }
+            .Some(.MultiPolygon(mp)) => {
+                for k in 0..mp.polygons.len() { polys.push(mp.polygons[k].clone()); burns.push(burn_val) }
+            }
+            _ => ()
+        }
+    }
+    let px_x = bb.width() / w.to_f64()
+    let px_y = bb.height() / h.to_f64()
+    let gt = try { geo_core.AffineTransform.north_up(bb.min_x, bb.max_y, px_x, px_y)? } catch { e => fail .Runtime("transform error: $e") }
+    let band = try { geo_raster.rasterize_polygons(polys.view_of(), burns.view_of(), w, h, gt, .Float(-9999.0))? } catch { e => fail .Runtime("rasterize failed: $e") }
+    let st_opt = try { geo_raster.band_stats(band)? } catch { e => fail .Runtime("stats error: $e") }
+    let (vpx, ndpx): (u64, u64) = match st_opt { .Some(st) => (st.count, st.nodata_count), .None => (0, w * h) }
+    let out_r = try { geo_raster.Raster.single_band(gt, fc.crs.clone(), move band)? } catch { e => fail .Runtime("raster error: $e") }
+    write_raster_any(pos[1], out_r, geo_io.GeoTiffWriteOptions.default())?
+    let rep = WriteSummaryJson {
+        command: "rasterize", output: pos[1].clone(), width: w, height: h, bands: 1, valid_pixels: vpx, nodata_pixels: ndpx,
+    }
+    if json_mode { println_out(std.json.encode(rep))? }
+    else { println_out("Rasterized ${polys.len()} polygon(s) -> ${rep.output} (${w} x ${h}, burned=${vpx})")? }
+}
+
+priv fn cmd_polygonize(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let pos = collect_positionals(args, [])
+    if pos.len() < 2 { fail .Usage("usage: bloodgeo polygonize <in.tif> <out.geojson> [--json]") }
+    let lim = geo_core.ParseLimits.default()
+    let (_, r) = open_raster_any(pos[0], lim)?
+    let polys = try { geo_raster.polygonize_band(r.bands[0], r.transform, .Four)? } catch { e => fail .Runtime("polygonize failed: $e") }
+    let fc = geo_vector.FeatureCollection.new(r.crs.clone())
+    for i in 0..polys.len() {
+        let f = geo_vector.Feature.new(.Some(.Polygon(polys[i].1.clone())))
+        f.set_prop("value", .Float(polys[i].0))
+        fc.push(move f)
+    }
+    try { geo_io.write_geojson(pos[1], fc)? } catch { e => fail .Runtime("write failed: $e") }
+    let rep = WriteSummaryJson {
+        command: "polygonize", output: pos[1].clone(), width: fc.len(), height: 1, bands: 0, valid_pixels: fc.len(), nodata_pixels: 0,
+    }
+    if json_mode { println_out(std.json.encode(rep))? }
+    else { println_out("Polygonized ${fc.len()} region(s) -> ${rep.output}")? }
+}
+
+priv fn cmd_buffer(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let .Some(ds) = flag_value(args, "--distance") else { fail .Usage("usage: bloodgeo buffer <in.geojson> <out.geojson> --distance <d> [--quad-segs 8] [--json]") }
+    let dist = parse_f64_arg(ds, "--distance")?
+    let qsegs = if flag_value(args, "--quad-segs") is .Some(qs) { parse_u32_arg(qs, "--quad-segs")? } else { 8u32 }
+    let pos = collect_positionals(args, ["--distance", "--quad-segs"])
+    if pos.len() < 2 { fail .Usage("missing <in.geojson> <out.geojson>") }
+
+    let lim = geo_core.ParseLimits.default()
+    let fc = try { geo_io.read_geojson(pos[0], lim)? } catch { e => fail .Runtime("read failed: $e") }
+    let out_fc = geo_vector.FeatureCollection.new(fc.crs.clone())
+    for i in 0..fc.features.len() {
+        let f = fc.features[i]
+        let ng: Option<geo_geometry.Geometry> = if f.geometry is .Some(g) {
+            let bg = try { geo_geometry.buffer(g, dist, qsegs)? } catch { e => fail .Runtime("buffer failed: $e") }
+            .Some(move bg)
+        } else {
+            .None
+        }
+        let nf = geo_vector.Feature.new(move ng)
+        let keys = f.prop_keys()
+        for k in 0..keys.len() {
+            if f.get_prop_cloned(keys[k]) is .Some(pv) { nf.set_prop(keys[k].clone(), move pv) }
+        }
+        out_fc.push(move nf)
+    }
+    try { geo_io.write_geojson(pos[1], out_fc)? } catch { e => fail .Runtime("write failed: $e") }
+    let rep = WriteSummaryJson {
+        command: "buffer", output: pos[1].clone(), width: out_fc.len(), height: 1, bands: 0, valid_pixels: out_fc.len(), nodata_pixels: 0,
+    }
+    if json_mode { println_out(std.json.encode(rep))? }
+    else { println_out("Buffered ${out_fc.len()} feature(s) (dist=$dist) -> ${rep.output}")? }
+}
+
+priv fn cmd_intersect(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let .Some(out_path) = flag_value_two(args, "-o", "--output") else {
+        fail .Usage("usage: bloodgeo intersect <a.geojson> <b.geojson> -o <out.geojson> [--json]")
+    }
+    let pos = collect_positionals(args, ["-o", "--output"])
+    if pos.len() < 2 { fail .Usage("missing <a.geojson> <b.geojson>") }
+    let lim = geo_core.ParseLimits.default()
+    let fca = try { geo_io.read_geojson(pos[0], lim)? } catch { e => fail .Runtime("read A failed: $e") }
+    let fcb = try { geo_io.read_geojson(pos[1], lim)? } catch { e => fail .Runtime("read B failed: $e") }
+
+    let out_fc = geo_vector.FeatureCollection.new(fca.crs.clone())
+    for i in 0..fca.features.len() {
+        let .Some(.Polygon(pa)) = fca.features[i].geometry else { continue }
+        for j in 0..fcb.features.len() {
+            let .Some(.Polygon(pb)) = fcb.features[j].geometry else { continue }
+            let mp = try { geo_geometry.polygon_intersection(pa, pb)? } catch { e => fail .Runtime("intersection failed: $e") }
+            if !mp.polygons.is_empty() {
+                let g: geo_geometry.Geometry = if mp.polygons.len() == 1 {
+                    .Polygon(mp.polygons[0].clone())
+                } else {
+                    .MultiPolygon(move mp)
+                }
+                let f = geo_vector.Feature.new(.Some(move g))
+                f.set_prop("left_idx", .Int(i.to_i64()))
+                f.set_prop("right_idx", .Int(j.to_i64()))
+                out_fc.push(move f)
+            }
+        }
+    }
+    try { geo_io.write_geojson(out_path, out_fc)? } catch { e => fail .Runtime("write failed: $e") }
+    let rep = WriteSummaryJson {
+        command: "intersect", output: out_path.clone(), width: out_fc.len(), height: 1, bands: 0, valid_pixels: out_fc.len(), nodata_pixels: 0,
+    }
+    if json_mode { println_out(std.json.encode(rep))? }
+    else { println_out("Intersected -> ${out_fc.len()} polygon(s) written to ${rep.output}")? }
+}
+
+priv fn cmd_spatial_join(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let .Some(out_path) = flag_value_two(args, "-o", "--output") else {
+        fail .Usage("usage: bloodgeo spatial-join <left.geojson> <right.geojson> -o <out.geojson> [--predicate intersects] [--json]")
+    }
+    let pred = if flag_value(args, "--predicate") is .Some(ps) { parse_join_predicate(ps)? } else { geo_vector.JoinPredicate.Intersects }
+    let pos = collect_positionals(args, ["-o", "--output", "--predicate"])
+    if pos.len() < 2 { fail .Usage("missing <left.geojson> <right.geojson>") }
+    let lim = geo_core.ParseLimits.default()
+    let left = try { geo_io.read_geojson(pos[0], lim)? } catch { e => fail .Runtime("read left failed: $e") }
+    let right = try { geo_io.read_geojson(pos[1], lim)? } catch { e => fail .Runtime("read right failed: $e") }
+
+    let pairs = geo_vector.spatial_join(left, right, pred)
+    let out_fc = geo_vector.FeatureCollection.new(left.crs.clone())
+    for k in 0..pairs.len() {
+        let (li, ri) = pairs[k]
+        let lf = left.features[li]
+        let rf = right.features[ri]
+        let nf = geo_vector.Feature.new(lf.geometry.clone())
+        let lkeys = lf.prop_keys()
+        for a in 0..lkeys.len() {
+            if lf.get_prop_cloned(lkeys[a]) is .Some(v) { nf.set_prop(lkeys[a].clone(), move v) }
+        }
+        let rkeys = rf.prop_keys()
+        for b in 0..rkeys.len() {
+            if rf.get_prop_cloned(rkeys[b]) is .Some(v) { nf.set_prop("right_${rkeys[b]}", move v) }
+        }
+        out_fc.push(move nf)
+    }
+    try { geo_io.write_geojson(out_path, out_fc)? } catch { e => fail .Runtime("write failed: $e") }
+    let rep = WriteSummaryJson {
+        command: "spatial-join", output: out_path.clone(), width: out_fc.len(), height: 1, bands: 0, valid_pixels: out_fc.len(), nodata_pixels: 0,
+    }
+    if json_mode { println_out(std.json.encode(rep))? }
+    else { println_out("Spatial join matched ${out_fc.len()} pair(s) -> ${rep.output}")? }
+}
+
+priv fn cmd_hillshade(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let az = if flag_value(args, "--azimuth") is .Some(s) { parse_f64_arg(s, "--azimuth")? } else { 315.0 }
+    let alt = if flag_value(args, "--altitude") is .Some(s) { parse_f64_arg(s, "--altitude")? } else { 45.0 }
+    let zf = if flag_value(args, "--z-factor") is .Some(s) { parse_f64_arg(s, "--z-factor")? } else { 1.0 }
+    let pos = collect_positionals(args, ["--azimuth", "--altitude", "--z-factor"])
+    if pos.len() < 2 { fail .Usage("usage: bloodgeo hillshade <dem.tif> <out.tif> [--azimuth 315] [--altitude 45] [--z-factor 1.0] [--json]") }
+    let lim = geo_core.ParseLimits.default()
+    let (_, dem) = open_raster_any(pos[0], lim)?
+    let hs = try { geo_terrain.hillshade(dem, az, alt, zf)? } catch { e => fail .Runtime("hillshade failed: $e") }
+    write_raster_any(pos[1], hs, geo_io.GeoTiffWriteOptions.default())?
+    let rep = WriteSummaryJson {
+        command: "hillshade", output: pos[1].clone(), width: hs.width, height: hs.height, bands: 1, valid_pixels: hs.width * hs.height, nodata_pixels: 0,
+    }
+    if json_mode { println_out(std.json.encode(rep))? }
+    else { println_out("Computed hillshade -> ${rep.output} (${rep.width} x ${rep.height})")? }
+}
+
+priv fn cmd_slope(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let unit: geo_terrain.SlopeUnit = match std.text.ascii_lower_str(flag_value(args, "--unit") ?? "deg") {
+        "deg" | "degrees" => .Degrees
+        "rad" | "radians" => .Radians
+        "pct" | "percent" => .Percent
+        u => fail .Usage("unknown --unit '$u' (expected deg|rad|pct)")
+    }
+    let zf = if flag_value(args, "--z-factor") is .Some(s) { parse_f64_arg(s, "--z-factor")? } else { 1.0 }
+    let pos = collect_positionals(args, ["--unit", "--z-factor"])
+    if pos.len() < 2 { fail .Usage("usage: bloodgeo slope <dem.tif> <out.tif> [--unit deg|rad|pct] [--z-factor 1.0] [--json]") }
+    let lim = geo_core.ParseLimits.default()
+    let (_, dem) = open_raster_any(pos[0], lim)?
+    let slp = try { geo_terrain.slope(dem, unit, zf)? } catch { e => fail .Runtime("slope failed: $e") }
+    write_raster_any(pos[1], slp, geo_io.GeoTiffWriteOptions.default())?
+    let rep = WriteSummaryJson {
+        command: "slope", output: pos[1].clone(), width: slp.width, height: slp.height, bands: 1, valid_pixels: slp.width * slp.height, nodata_pixels: 0,
+    }
+    if json_mode { println_out(std.json.encode(rep))? }
+    else { println_out("Computed slope -> ${rep.output} (${rep.width} x ${rep.height})")? }
+}
+
+priv fn cmd_contour(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let .Some(ivs) = flag_value(args, "--interval") else {
+        fail .Usage("usage: bloodgeo contour <dem.tif> <out.geojson> --interval <val> [--base 0] [--json]")
+    }
+    let interval = parse_f64_arg(ivs, "--interval")?
+    let base = if flag_value(args, "--base") is .Some(bs) { parse_f64_arg(bs, "--base")? } else { 0.0 }
+    let pos = collect_positionals(args, ["--interval", "--base"])
+    if pos.len() < 2 { fail .Usage("missing <dem.tif> <out.geojson>") }
+    let lim = geo_core.ParseLimits.default()
+    let (_, dem) = open_raster_any(pos[0], lim)?
+    let segs = try { geo_terrain.extract_contours(dem, interval, base)? } catch { e => fail .Runtime("contour failed: $e") }
+    let fc = geo_vector.FeatureCollection.new(dem.crs.clone())
+    for i in 0..segs.len() {
+        let f = geo_vector.Feature.new(.Some(.LineString(segs[i].1.clone())))
+        f.set_prop("elev", .Float(segs[i].0))
+        fc.push(move f)
+    }
+    try { geo_io.write_geojson(pos[1], fc)? } catch { e => fail .Runtime("write failed: $e") }
+    let rep = WriteSummaryJson {
+        command: "contour", output: pos[1].clone(), width: fc.len(), height: 1, bands: 0, valid_pixels: fc.len(), nodata_pixels: 0,
+    }
+    if json_mode { println_out(std.json.encode(rep))? }
+    else { println_out("Extracted ${fc.len()} contour segment(s) -> ${rep.output}")? }
+}

@@ -150,10 +150,14 @@ jobs:
           name: ${{ needs.gate.outputs.artifact_name }}
           path: bundle
 
-      - name: Re-verify SHA256SUMS.txt before publication
+      - name: Re-verify bundle structure and SHA256SUMS.txt before publication
         shell: bash
         run: |
           set -euo pipefail
+          echo "=== Downloaded Release Bundle Inventory ==="
+          find bundle -maxdepth 3 -ls | LC_ALL=C sort
+          [[ -s bundle/release-notes.md ]] || { echo "ERROR: missing or empty bundle/release-notes.md" >&2; exit 1; }
+          [[ -s bundle/release-assets/SHA256SUMS.txt ]] || { echo "ERROR: missing or empty bundle/release-assets/SHA256SUMS.txt" >&2; exit 1; }
           cd bundle/release-assets
           sha256sum -c SHA256SUMS.txt
           ls -la

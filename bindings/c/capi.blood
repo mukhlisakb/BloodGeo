@@ -1,0 +1,82 @@
+namespace bloodgeo_capi
+
+// ============================================================================
+// Phase 9: Stable Versioned C ABI for BloodGeo (`--emit cdylib|staticlib --emit-header`)
+// Thread-safe, pure value-type ABI (zero hidden global mutable state).
+// ============================================================================
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BloodGeoCoord2D {
+    pub x: f64
+    pub y: f64
+    pub status: i32 // 0 = OK, non-zero = error
+}
+
+/// Returns BloodGeo C ABI version packed as `(major << 16) | (minor << 8) | patch`.
+@export("bloodgeo_abi_version")
+pub fn abi_version() -> u32 {
+    (0u32 << 16) | (1u32 << 8) | 12u32
+}
+
+/// Transforms a 2D point from `src_epsg` to `dst_epsg` using BloodGeo's native CRS engine.
+@export("bloodgeo_transform_epsg_point")
+pub fn transform_epsg_point(src_epsg: u32, dst_epsg: u32, x: f64, y: f64) -> BloodGeoCoord2D {
+    let .Ok(tx) = try geo_crs.Transformer.from_epsg(src_epsg, dst_epsg) else {
+        return BloodGeoCoord2D { x: 0.0, y: 0.0, status: -1 }
+    }
+    match (try tx.transform_point(geo_core.Coord2D { x, y })) {
+        .Ok(p) => BloodGeoCoord2D { x: p.x, y: p.y, status: 0 }
+        .Err(_) => BloodGeoCoord2D { x: 0.0, y: 0.0, status: -2 }
+    }
+}
+
+/// Computes WGS84 ellipsoidal Vincenty geodesic distance in meters (`< 0` on invalid coordinates).
+@export("bloodgeo_geodesic_distance_wgs84")
+pub fn geodesic_distance_wgs84(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+    match (try geo_crs.geodesic_distance_m(
+        geo_core.Coord2D { x: lon1, y: lat1 },
+        geo_core.Coord2D { x: lon2, y: lat2 },
+        geo_core.ELLIPSOID_WGS84,
+    )) {
+        .Ok(d) => d
+        .Err(_) => -1.0
+    }
+}
+
+/// Exact Shewchuk (1997) adaptive `orient2d` predicate (`+1` CCW, `-1` CW, `0` collinear).
+@export("bloodgeo_orient2d")
+pub fn capi_orient2d(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> i8 {
+    geo_geometry.orient2d(
+        geo_core.Coord2D { x: ax, y: ay },
+        geo_core.Coord2D { x: bx, y: by },
+        geo_core.Coord2D { x: cx, y: cy },
+    )
+}
+
+/// Computes scalar NDVI `(nir - red) / (nir + red)` returning `nodata` on NaN/NoData/zero denominator.
+@export("bloodgeo_ndvi_f32")
+pub fn capi_ndvi_f32(nir: f32, red: f32, nodata: f32) -> f32 {
+    if !nir.is_finite() || !red.is_finite() || nir == nodata || red == nodata {
+        return nodata
+    }
+    let den = nir + red
+    if den.abs() <= 1e-12f32 { nodata } else { (nir - red) / den }
+}
+
+/// Maps 2D grid coordinates `(x, y)` to a 2D Hilbert curve index of given `order`.
+@export("bloodgeo_hilbert_xy_to_d")
+pub fn capi_hilbert_xy_to_d(order: u32, x: u32, y: u32) -> u64 {
+    geo_index.hilbert_xy_to_d(order, x, y)
+}
+
+test "C ABI exported functions execute cleanly" {
+    assert abi_version() == 268
+    let p = transform_epsg_point(4326, 32748, 106.8456, -6.2088)
+    assert p.status == 0 && (p.x - 704207.168856).abs() < 1e-3
+    let d = geodesic_distance_wgs84(0.0, 0.0, 1.0, 0.0)
+    assert (d - 111319.490793).abs() < 0.01
+    assert capi_orient2d(0.0, 0.0, 1e8, 1e8, 2e8, 2e8 + 1e-6) == 1i8
+    assert (capi_ndvi_f32(0.8f32, 0.2f32, -9999.0f32) - 0.6f32).abs() < 1e-6f32
+    assert capi_hilbert_xy_to_d(4, 0, 0) == 0
+}

@@ -50,8 +50,10 @@ if [[ "$USE_WORKING_TREE" == "true" ]]; then
   mkdir -p "$REPO_MIRROR"
   git -C "$REPO_MIRROR" init --quiet -b main
   # Copy workspace files (excluding .git and local caches)
+  extra_dirs=()
+  [[ -d "${REPO_DIR}/bindings" ]] && extra_dirs+=(bindings)
   tar -C "$REPO_DIR" --exclude='.git' --exclude='.blood' -cf - \
-    workspace.blood package.lock pkg cli tests README.md CHANGELOG.md | tar -C "$REPO_MIRROR" -xf -
+    workspace.blood package.lock pkg cli tests README.md CHANGELOG.md "${extra_dirs[@]}" | tar -C "$REPO_MIRROR" -xf -
   git -C "$REPO_MIRROR" add -A
   git -C "$REPO_MIRROR" -c user.name="BloodGeo Verify" -c user.email="verify@bloodgeo.local" \
     commit --quiet -m "snapshot for external consumer verification"
