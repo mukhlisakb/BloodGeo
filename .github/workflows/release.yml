@@ -70,14 +70,14 @@ jobs:
           echo "should_publish=${publish}" >> "$GITHUB_OUTPUT"
 
           if [[ "$publish" == "true" ]]; then
-            for manifest in pkg/*/package.blood; do
+            for manifest in pkg/*/package.blood cli/package.blood; do
               pkg_ver="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest" | head -n 1)"
               if [[ "$pkg_ver" != "$base_version" ]]; then
                 echo "ERROR: ${manifest} declares version '${pkg_ver}', expected '${base_version}' for tag '${tag}'"
                 exit 1
               fi
             done
-            echo "OK: all pkg/*/package.blood manifests match version ${base_version}"
+            echo "OK: all pkg/* and cli manifests match version ${base_version}"
           else
             echo "Dry-run mode (${tag}): skipping strict tag-to-manifest version lock check"
           fi
@@ -141,17 +141,22 @@ jobs:
           blood test
           blood bench --samples 5
 
-      - name: Build release package archive & benchmark report
+      - name: Build CLI binary, release package archive & benchmark report
         shell: bash
         run: |
           set -euo pipefail
           tag="${{ needs.validate-tag.outputs.tag }}"
           host="${{ matrix.blood_host }}"
           mkdir -p dist
+          blood build geo_cli.main -o "dist/bloodgeo"
+          chmod +x "dist/bloodgeo"
+          "dist/bloodgeo" --version
+          tar -czf "dist/bloodgeo-${tag}-${host}.tar.gz" -C dist bloodgeo
+          rm -f dist/bloodgeo
           tar -czf "dist/bloodgeo-${tag}-pkg-src.tar.gz" \
-            workspace.blood package.lock README.md CHANGELOG.md LICENSE* pkg/ 2>/dev/null || \
+            workspace.blood package.lock README.md CHANGELOG.md LICENSE* pkg/ cli/ 2>/dev/null || \
           tar -czf "dist/bloodgeo-${tag}-pkg-src.tar.gz" \
-            workspace.blood package.lock README.md CHANGELOG.md pkg/
+            workspace.blood package.lock README.md CHANGELOG.md pkg/ cli/
           blood bench --samples 5 > "dist/bloodgeo-${tag}-bench-${host}.txt"
 
       - name: Upload build artifacts
@@ -183,6 +188,8 @@ jobs:
           set -euo pipefail
           tag="${{ needs.validate-tag.outputs.tag }}"
           mkdir -p release-assets
+          cp incoming/release-linux-x86_64/bloodgeo-${tag}-linux-x86_64.tar.gz release-assets/
+          cp incoming/release-macos-arm64/bloodgeo-${tag}-macos-arm64.tar.gz release-assets/
           cp incoming/release-linux-x86_64/bloodgeo-${tag}-pkg-src.tar.gz release-assets/
           cp incoming/release-linux-x86_64/bloodgeo-${tag}-bench-linux-x86_64.txt release-assets/
           cp incoming/release-macos-arm64/bloodgeo-${tag}-bench-macos-arm64.txt release-assets/
@@ -214,10 +221,17 @@ jobs:
           blood pkg add github:${repo}@${tag} --path pkg/geo_raster
           blood pkg add github:${repo}@${tag} --path pkg/geo_geometry
           blood pkg add github:${repo}@${tag} --path pkg/geo_vector
+          blood pkg add github:${repo}@${tag} --path pkg/geo_crs
+          blood pkg add github:${repo}@${tag} --path pkg/geo_index
+          blood pkg add github:${repo}@${tag} --path pkg/geo_remote
 
           # Raster & vector I/O drivers (requires .Fs)
           blood pkg add github:${repo}@${tag} --path pkg/geo_io --caps .Fs
           \`\`\`
+
+          ### Prebuilt \`bloodgeo\` CLI Binaries
+          - \`bloodgeo-${tag}-linux-x86_64.tar.gz\`
+          - \`bloodgeo-${tag}-macos-arm64.tar.gz\`
 
           ### Verification Checksums
           Verify downloaded release archives with \`sha256sum -c SHA256SUMS.txt\`.

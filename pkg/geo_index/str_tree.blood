@@ -1,0 +1,294 @@
+namespace geo_index
+
+/// Entry indexed in any BloodGeo spatial index.
+@derive(Copy, Eq, Show)
+pub struct IndexEntry {
+    pub bounds: geo_core.BBox
+    pub id: u64
+}
+
+/// Nearest-neighbor query result ordered by squared Euclidean distance.
+@derive(Copy, Eq, Show)
+pub struct Neighbor {
+    pub id: u64
+    pub distance_sq: f64
+}
+
+/// Minimum squared Euclidean distance from point `p` to axis-aligned bounding box `b` (0 if inside).
+pub fn bbox_point_dist_sq(p: geo_core.Coord2D, b: geo_core.BBox) -> f64 {
+    let dx = if p.x < b.min_x {
+        b.min_x - p.x
+    } else if p.x > b.max_x {
+        p.x - b.max_x
+    } else {
+        0.0
+    }
+    let dy = if p.y < b.min_y {
+        b.min_y - p.y
+    } else if p.y > b.max_y {
+        p.y - b.max_y
+    } else {
+        0.0
+    }
+    dx * dx + dy * dy
+}
+
+@derive(Copy)
+priv struct StrNode {
+    bounds: geo_core.BBox
+    is_leaf: bool
+    /// For leaf nodes: range `[start, end)` inside `entries`.
+    /// For internal nodes: range `[start, end)` inside `nodes`.
+    start: u32
+    end: u32
+}
+
+/// Immutable bulk-loaded Sort-Tile-Recursive R-Tree stored in a flat contiguous `Vec` arena.
+/// Uses iterative traversal (zero recursion stack overflow risk).
+pub struct StrTree {
+    priv entries: Vec<IndexEntry>
+    priv nodes: Vec<StrNode>
+    priv root: Option<u32>
+}
+
+priv fn cmp_f64_ord(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_entry_x(a: IndexEntry, b: IndexEntry) -> Ordering {
+    let ax = a.bounds.min_x + a.bounds.max_x
+    let bx = b.bounds.min_x + b.bounds.max_x
+    let o = cmp_f64_ord(ax, bx)
+    if o is .Equal { a.id.cmp(b.id) } else { o }
+}
+
+priv fn cmp_entry_y(a: IndexEntry, b: IndexEntry) -> Ordering {
+    let ay = a.bounds.min_y + a.bounds.max_y
+    let by = b.bounds.min_y + b.bounds.max_y
+    let o = cmp_f64_ord(ay, by)
+    if o is .Equal { a.id.cmp(b.id) } else { o }
+}
+
+priv fn cmp_node_x(a: StrNode, b: StrNode) -> Ordering {
+    cmp_f64_ord(a.bounds.min_x + a.bounds.max_x, b.bounds.min_x + b.bounds.max_x)
+}
+
+priv fn cmp_node_y(a: StrNode, b: StrNode) -> Ordering {
+    cmp_f64_ord(a.bounds.min_y + a.bounds.max_y, b.bounds.min_y + b.bounds.max_y)
+}
+
+/// Builds a bulk-loaded STR-Tree over `items` with branching factor `node_capacity` (default 16).
+pub fn StrTree.build(items: [IndexEntry], node_capacity: u64 = 16) -> StrTree {
+    if items.is_empty() {
+        return StrTree { entries: [], nodes: [], root: .None }
+    }
+    let cap = std.num.max(2u64, node_capacity)
+    let n = items.len()
+    let sorted = items.to_vec()
+
+    // Step 1: STR sort leaves by X into sqrt(ceil(N/M)) vertical slices, then by Y within each slice.
+    let num_leaves = (n - 1) / cap + 1
+    let slices = std.num.max(1u64, std.f64.ceil(std.f64.sqrt(num_leaves.to_f64())).to_u64())
+    sorted.sort_by { a, b => cmp_entry_x(a, b) }
+
+    let slice_len = slices * cap
+    let entries = Vec.with_capacity<IndexEntry>(n)
+    let s_off: u64 = 0
+    while s_off < n {
+        let s_end = std.num.min(n, s_off + slice_len)
+        let chunk = Vec.with_capacity<IndexEntry>(s_end - s_off)
+        for i in s_off..s_end { chunk.push(sorted[i]) }
+        chunk.sort_by { a, b => cmp_entry_y(a, b) }
+        for i in 0..chunk.len() { entries.push(chunk[i]) }
+        s_off = s_end
+    }
+
+    // Step 2: Pack leaf nodes into flat arena.
+    let nodes = Vec.with_capacity<StrNode>(num_leaves + num_leaves / cap + 4)
+    let level_start: u64 = 0
+    let e_off: u64 = 0
+    while e_off < n {
+        let e_end = std.num.min(n, e_off + cap)
+        let bb = entries[e_off].bounds
+        for i in (e_off + 1)..e_end {
+            bb = geo_core.BBox.union(bb, entries[i].bounds)
+        }
+        nodes.push(StrNode { bounds: bb, is_leaf: true, start: e_off.to_u32(), end: e_end.to_u32() })
+        e_off = e_end
+    }
+    let level_end = nodes.len()
+
+    // Step 3: Build internal levels bottom-up until a single root remains.
+    while level_end - level_start > 1 {
+        let cur_count = level_end - level_start
+        // Sort current level nodes by STR before grouping parents.
+        let level_nodes = Vec.with_capacity<StrNode>(cur_count)
+        for i in level_start..level_end { level_nodes.push(nodes[i]) }
+        level_nodes.sort_by { a, b => cmp_node_x(a, b) }
+
+        let parent_leaves = (cur_count - 1) / cap + 1
+        let p_slices = std.num.max(1u64, std.f64.ceil(std.f64.sqrt(parent_leaves.to_f64())).to_u64())
+        let p_slice_len = p_slices * cap
+        let write_idx = level_start
+        let off: u64 = 0
+        while off < cur_count {
+            let end = std.num.min(cur_count, off + p_slice_len)
+            let chunk = Vec.with_capacity<StrNode>(end - off)
+            for i in off..end { chunk.push(level_nodes[i]) }
+            chunk.sort_by { a, b => cmp_node_y(a, b) }
+            for i in 0..chunk.len() {
+                nodes[write_idx] = chunk[i]
+                write_idx += 1
+            }
+            off = end
+        }
+
+        let next_start = nodes.len()
+        let c_off = level_start
+        while c_off < level_end {
+            let c_end = std.num.min(level_end, c_off + cap)
+            let bb = nodes[c_off].bounds
+            for i in (c_off + 1)..c_end {
+                bb = geo_core.BBox.union(bb, nodes[i].bounds)
+            }
+            nodes.push(StrNode { bounds: bb, is_leaf: false, start: c_off.to_u32(), end: c_end.to_u32() })
+            c_off = c_end
+        }
+        level_start = next_start
+        level_end = nodes.len()
+    }
+
+    StrTree { entries, nodes, root: .Some(level_start.to_u32()) }
+}
+
+pub fn StrTree.len(tree: StrTree) -> u64 { tree.entries.len() }
+pub fn StrTree.is_empty(tree: StrTree) -> bool { tree.entries.is_empty() }
+
+/// Iterative bounding-box intersection search appending matching IDs into `out_ids`.
+pub fn StrTree.search_bbox(tree: StrTree, query: geo_core.BBox, mut out_ids: Vec<u64>) {
+    let .Some(root_idx) = tree.root else { return }
+    let stack = Vec.with_capacity<u32>(64)
+    stack.push(root_idx)
+    while (try stack.pop()).ok() is .Some(node_idx) {
+        let node = tree.nodes[node_idx.to_u64()]
+        if !node.bounds.intersects(query) {
+            continue
+        }
+        let s = node.start.to_u64()
+        let e = node.end.to_u64()
+        if node.is_leaf {
+            for i in s..e {
+                if tree.entries[i].bounds.intersects(query) {
+                    out_ids.push(tree.entries[i].id)
+                }
+            }
+        } else {
+            for i in s..e {
+                stack.push(i.to_u32())
+            }
+        }
+    }
+}
+
+pub fn StrTree.search_point(tree: StrTree, p: geo_core.Coord2D, mut out_ids: Vec<u64>) {
+    let q = geo_core.BBox { min_x: p.x, min_y: p.y, max_x: p.x, max_y: p.y }
+    tree.search_bbox(q, mut out_ids)
+}
+
+// Binary min-heap item for exact best-first k-NN search
+@derive(Copy)
+priv struct HeapItem {
+    dist_sq: f64
+    is_entry: bool
+    index: u32
+    tie_id: u64
+}
+
+priv fn heap_less(a: HeapItem, b: HeapItem) -> bool {
+    if a.dist_sq < b.dist_sq {
+        true
+    } else if a.dist_sq > b.dist_sq {
+        false
+    } else if a.is_entry != b.is_entry {
+        a.is_entry
+    } else {
+        a.tie_id < b.tie_id
+    }
+}
+
+priv fn heap_push(mut h: Vec<HeapItem>, item: HeapItem) {
+    h.push(item)
+    let i = h.len() - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if heap_less(h[i], h[parent]) {
+            let tmp = h[i]
+            h[i] = h[parent]
+            h[parent] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut h: Vec<HeapItem>) -> Option<HeapItem> {
+    let n = h.len()
+    if n == 0 { return .None }
+    let top = h[0]
+    let last = h[n - 1]
+    h.truncate(n - 1)
+    let new_n = h.len()
+    if new_n > 0 {
+        h[0] = last
+        let i: u64 = 0
+        while true {
+            let l = 2 * i + 1
+            let r = 2 * i + 2
+            let best = i
+            if l < new_n && heap_less(h[l], h[best]) { best = l }
+            if r < new_n && heap_less(h[r], h[best]) { best = r }
+            if best == i { break }
+            let tmp = h[i]
+            h[i] = h[best]
+            h[best] = tmp
+            i = best
+        }
+    }
+    .Some(top)
+}
+
+/// Exact best-first k-nearest-neighbor search returning up to `k` neighbors sorted by distance.
+pub fn StrTree.nearest_k(tree: StrTree, p: geo_core.Coord2D, k: u64) -> Vec<Neighbor> {
+    let out = Vec.with_capacity<Neighbor>(k)
+    if k == 0 { return out }
+    let .Some(root_idx) = tree.root else { return out }
+
+    let pq = Vec.with_capacity<HeapItem>(64)
+    let rd = bbox_point_dist_sq(p, tree.nodes[root_idx.to_u64()].bounds)
+    heap_push(mut pq, HeapItem { dist_sq: rd, is_entry: false, index: root_idx, tie_id: 0 })
+
+    while out.len() < k {
+        let .Some(cur) = heap_pop(mut pq) else { break }
+        if cur.is_entry {
+            out.push(Neighbor { id: cur.tie_id, distance_sq: cur.dist_sq })
+        } else {
+            let node = tree.nodes[cur.index.to_u64()]
+            let s = node.start.to_u64()
+            let e = node.end.to_u64()
+            if node.is_leaf {
+                for i in s..e {
+                    let ent = tree.entries[i]
+                    let d = bbox_point_dist_sq(p, ent.bounds)
+                    heap_push(mut pq, HeapItem { dist_sq: d, is_entry: true, index: i.to_u32(), tie_id: ent.id })
+                }
+            } else {
+                for i in s..e {
+                    let d = bbox_point_dist_sq(p, tree.nodes[i].bounds)
+                    heap_push(mut pq, HeapItem { dist_sq: d, is_entry: false, index: i.to_u32(), tie_id: i })
+                }
+            }
+        }
+    }
+    out
+}

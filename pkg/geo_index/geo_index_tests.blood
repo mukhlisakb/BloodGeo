@@ -1,0 +1,192 @@
+namespace geo_index
+
+test "StrTree bulk load, bbox/point queries, and exact k-NN match brute force" {
+    let entries = Vec.with_capacity<IndexEntry>(250)
+    for i in 0..250 {
+        let x = ((i * 37) % 100).to_f64()
+        let y = ((i * 53) % 100).to_f64()
+        entries.push(IndexEntry {
+            bounds: geo_core.BBox { min_x: x, min_y: y, max_x: x + 3.5, max_y: y + 2.5 }
+            id: i + 1000
+        })
+    }
+    let tree = StrTree.build(entries.view_of(), 8)
+    assert tree.len() == 250 && !tree.is_empty()
+
+    // Exact bbox match against brute-force scan
+    let q = geo_core.BBox { min_x: 20.0, min_y: 30.0, max_x: 45.0, max_y: 55.0 }
+    let got = Vec.new<u64>()
+    tree.search_bbox(q, mut got)
+    got.sort()
+
+    let expected = Vec.new<u64>()
+    for i in 0..entries.len() {
+        if entries[i].bounds.intersects(q) {
+            expected.push(entries[i].id)
+        }
+    }
+    expected.sort()
+    assert got == expected
+
+    // Point query
+    let pt = geo_core.Coord2D { x: 25.5, y: 35.5 }
+    let pt_hits = Vec.new<u64>()
+    tree.search_point(pt, mut pt_hits)
+    pt_hits.sort()
+    let pt_exp = Vec.new<u64>()
+    let pq_box = geo_core.BBox { min_x: pt.x, min_y: pt.y, max_x: pt.x, max_y: pt.y }
+    for i in 0..entries.len() {
+        if entries[i].bounds.intersects(pq_box) { pt_exp.push(entries[i].id) }
+    }
+    pt_exp.sort()
+    assert pt_hits == pt_exp
+
+    // Exact k-NN (k = 10) vs brute-force sorted distances
+    let nn = tree.nearest_k(geo_core.Coord2D { x: 42.3, y: 61.7 }, 10)
+    assert nn.len() == 10
+    let brute = Vec.with_capacity<Neighbor>(entries.len())
+    for i in 0..entries.len() {
+        let d = bbox_point_dist_sq(geo_core.Coord2D { x: 42.3, y: 61.7 }, entries[i].bounds)
+        brute.push(Neighbor { id: entries[i].id, distance_sq: d })
+    }
+    brute.sort_by { a, b =>
+        if a.distance_sq < b.distance_sq {
+            .Less
+        } else if a.distance_sq > b.distance_sq {
+            .Greater
+        } else {
+            a.id.cmp(b.id)
+        }
+    }
+    for i in 0..10 {
+        assert nn[i].id == brute[i].id
+        assert (nn[i].distance_sq - brute[i].distance_sq).abs() < 1e-12
+    }
+}
+
+test "Dynamic RTree insert, multi-level splits, delete, update, search, and k-NN" {
+    let rt = RTree.new(6)
+    assert rt.is_empty()
+    let entries = Vec.with_capacity<IndexEntry>(120)
+    for i in 0..120 {
+        let x = ((i * 29) % 80).to_f64()
+        let y = ((i * 41) % 80).to_f64()
+        let ent = IndexEntry {
+            bounds: geo_core.BBox { min_x: x, min_y: y, max_x: x + 2.0, max_y: y + 2.0 }
+            id: i
+        }
+        entries.push(ent)
+        rt.insert(ent)
+    }
+    assert rt.len() == 120
+
+    // Delete every 5th entry
+    for i in 0..120 {
+        if i % 5 == 0 {
+            assert rt.delete(entries[i].id, entries[i].bounds)
+        }
+    }
+    assert rt.len() == 96
+    // Deleting again returns false
+    assert !rt.delete(entries[0].id, entries[0].bounds)
+
+    // Update entry 1 to far corner [200, 200]..[202, 202]
+    let new_b = geo_core.BBox { min_x: 200.0, min_y: 200.0, max_x: 202.0, max_y: 202.0 }
+    assert rt.update(entries[1].id, entries[1].bounds, new_b)
+    let far_hits = Vec.new<u64>()
+    rt.search_bbox(geo_core.BBox { min_x: 199.0, min_y: 199.0, max_x: 203.0, max_y: 203.0 }, mut far_hits)
+    assert far_hits.len() == 1 && far_hits[0] == 1
+
+    // k-NN near [201, 201] must return id 1 first with dist_sq == 0
+    let nn = rt.nearest_k(geo_core.Coord2D { x: 201.0, y: 201.0 }, 3)
+    assert nn.len() == 3
+    assert nn[0].id == 1 && nn[0].distance_sq == 0.0
+    assert nn[1].distance_sq >= nn[0].distance_sq && nn[2].distance_sq >= nn[1].distance_sq
+}
+
+test "Geohash encode and decode bbox roundtrip" {
+    // Known reference: London (-0.1276, 51.5072) -> "gcpvj0..."
+    let gh_lon = geohash_encode(-0.1276, 51.5072, 6)?
+    assert gh_lon == "gcpvj0"
+    let bb = geohash_decode_bbox(gh_lon)?
+    assert bb.contains_point(geo_core.Coord2D { x: -0.1276, y: 51.5072 })
+
+    // Jakarta (106.8456, -6.2088)
+    let gh_jkt = geohash_encode(106.8456, -6.2088, 8)?
+    assert gh_jkt.len() == 8
+    let bb_jkt = geohash_decode_bbox(gh_jkt)?
+    assert bb_jkt.contains_point(geo_core.Coord2D { x: 106.8456, y: -6.2088 })
+
+    // Invalid inputs rejected
+    assert (try geohash_encode(0.0, 0.0, 0)) is .Err(.InvalidArgument)
+    assert (try geohash_encode(200.0, 0.0, 5)) is .Err(.InvalidCoordinate)
+    assert (try geohash_decode_bbox("invalid!")) is .Err(.InvalidArgument)
+}
+
+test "property: StrTree search_bbox and nearest_k match brute-force scan" {
+    verify.property(seed: 515, trials: 60) { mut t =>
+        let n = t.pick(80) + 1
+        let entries = Vec.with_capacity<IndexEntry>(n)
+        for i in 0..n {
+            let x = t.pick(200).to_f64()
+            let y = t.pick(200).to_f64()
+            let w = (t.pick(15) + 1).to_f64()
+            let h = (t.pick(15) + 1).to_f64()
+            entries.push(IndexEntry {
+                bounds: geo_core.BBox { min_x: x, min_y: y, max_x: x + w, max_y: y + h }
+                id: i
+            })
+        }
+        let tree = StrTree.build(entries.view_of(), 4)
+        let qx = t.pick(180).to_f64()
+        let qy = t.pick(180).to_f64()
+        let q = geo_core.BBox { min_x: qx, min_y: qy, max_x: qx + 30.0, max_y: qy + 30.0 }
+        let got = Vec.new<u64>()
+        tree.search_bbox(q, mut got)
+        got.sort()
+        let exp = Vec.new<u64>()
+        for i in 0..n {
+            if entries[i].bounds.intersects(q) { exp.push(entries[i].id) }
+        }
+        exp.sort()
+        if got != exp { return false }
+
+        let k = std.num.min(n, 5u64)
+        let qp = geo_core.Coord2D { x: qx + 15.0, y: qy + 15.0 }
+        let nn = tree.nearest_k(qp, k)
+        if nn.len() != k { return false }
+        let brute_min = std.f64.INFINITY
+        for i in 0..n {
+            let d = bbox_point_dist_sq(qp, entries[i].bounds)
+            if d < brute_min { brute_min = d }
+        }
+        (nn[0].distance_sq - brute_min).abs() < 1e-12
+    }
+}
+
+/// Phase 5a spatial index microbenchmark: bulk-load 10,000 boxes & run 100 bbox queries.
+pub fn bench_strtree_10k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 10000
+    let entries = Vec.with_capacity<IndexEntry>(n)
+    for i in 0..n {
+        let x = ((i * 73) % 1000).to_f64()
+        let y = ((i * 137) % 1000).to_f64()
+        entries.push(IndexEntry {
+            bounds: geo_core.BBox { min_x: x, min_y: y, max_x: x + 2.0, max_y: y + 2.0 }
+            id: i
+        })
+    }
+    let tree = StrTree.build(entries.view_of(), 16)
+    let hits = Vec.with_capacity<u64>(64)
+    let acc: u64 = 0
+    while b.step() {
+        for q in 0..100 {
+            hits.clear()
+            let qx = ((q * 31) % 950).to_f64()
+            let qy = ((q * 47) % 950).to_f64()
+            tree.search_bbox(geo_core.BBox { min_x: qx, min_y: qy, max_x: qx + 20.0, max_y: qy + 20.0 }, mut hits)
+            acc += hits.len()
+        }
+    }
+    acc
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "geo_remote"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "geo_core" }
+        Dep { name: "geo_numeric" }
+        Dep { name: "geo_raster" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

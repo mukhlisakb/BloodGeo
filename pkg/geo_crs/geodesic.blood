@@ -1,0 +1,100 @@
+namespace geo_crs
+
+const MEAN_EARTH_RADIUS_M: f64 = 6371008.8
+
+/// Spherical Haversine distance in meters between two WGS84 `(lon_deg, lat_deg)` points.
+/// Explicitly spherical — use `geodesic_distance_m` for sub-millimeter ellipsoidal accuracy.
+pub fn spherical_distance_m(a: geo_core.Coord2D, b: geo_core.Coord2D) -> f64 fails { CrsError } {
+    if !a.is_finite() || !b.is_finite() {
+        fail .InvalidCoordinate
+    }
+    if a.y < -90.0 || a.y > 90.0 || b.y < -90.0 || b.y > 90.0 {
+        fail .DomainOutOfRange
+    }
+    let dlat = (b.y - a.y) * DEG_TO_RAD
+    let dlon = (b.x - a.x) * DEG_TO_RAD
+    let lat1 = a.y * DEG_TO_RAD
+    let lat2 = b.y * DEG_TO_RAD
+    let s1 = std.f64.sin(dlat * 0.5)
+    let s2 = std.f64.sin(dlon * 0.5)
+    let h = std.f64.clamp(s1 * s1 + std.f64.cos(lat1) * std.f64.cos(lat2) * s2 * s2, 0.0, 1.0)
+    2.0 * MEAN_EARTH_RADIUS_M * std.f64.asin(std.f64.sqrt(h))
+}
+
+/// Ellipsoidal geodesic distance in meters using Vincenty's inverse formula on `ellipsoid`
+/// (coordinates are `(lon_deg, lat_deg)` in degrees; accuracy < 0.5 mm on WGS84).
+pub fn geodesic_distance_m(a: geo_core.Coord2D, b: geo_core.Coord2D, ell: geo_core.Ellipsoid) -> f64 fails { CrsError } {
+    if !a.is_finite() || !b.is_finite() {
+        fail .InvalidCoordinate
+    }
+    if a.y < -90.0 || a.y > 90.0 || b.y < -90.0 || b.y > 90.0 {
+        fail .DomainOutOfRange
+    }
+    if a.x == b.x && a.y == b.y {
+        return 0.0
+    }
+    let f = ell.flattening()
+    if f == 0.0 {
+        return spherical_distance_m(a, b)?
+    }
+    let a_axis = ell.semi_major_a
+    let b_axis = ell.semi_minor_b()
+
+    let phi1 = a.y * DEG_TO_RAD
+    let phi2 = b.y * DEG_TO_RAD
+    let big_l = (b.x - a.x) * DEG_TO_RAD
+
+    let u1 = std.f64.atan((1.0 - f) * std.f64.tan(phi1))
+    let u2 = std.f64.atan((1.0 - f) * std.f64.tan(phi2))
+    let (sin_u1, cos_u1) = std.f64.sin_cos(u1)
+    let (sin_u2, cos_u2) = std.f64.sin_cos(u2)
+
+    let lam = big_l
+    let sin_sigma: f64 = 0.0
+    let cos_sigma: f64 = 0.0
+    let sigma: f64 = 0.0
+    let cos_sq_alpha: f64 = 0.0
+    let cos_2sigma_m: f64 = 0.0
+    let converged = for _iter in 0..200 {
+        let (sin_lam, cos_lam) = std.f64.sin_cos(lam)
+        let t1 = cos_u2 * sin_lam
+        let t2 = cos_u1 * sin_u2 - sin_u1 * cos_u2 * cos_lam
+        sin_sigma = std.f64.hypot(t1, t2)
+        if sin_sigma == 0.0 {
+            return 0.0
+        }
+        cos_sigma = sin_u1 * sin_u2 + cos_u1 * cos_u2 * cos_lam
+        sigma = std.f64.atan2(sin_sigma, cos_sigma)
+        let sin_alpha = (cos_u1 * cos_u2 * sin_lam) / sin_sigma
+        cos_sq_alpha = 1.0 - sin_alpha * sin_alpha
+        cos_2sigma_m = if cos_sq_alpha != 0.0 {
+            cos_sigma - (2.0 * sin_u1 * sin_u2) / cos_sq_alpha
+        } else {
+            0.0
+        }
+        let big_c = (f / 16.0) * cos_sq_alpha * (4.0 + f * (4.0 - 3.0 * cos_sq_alpha))
+        let lam_prev = lam
+        lam = big_l + (1.0 - big_c) * f * sin_alpha * (
+            sigma + big_c * sin_sigma * (cos_2sigma_m + big_c * cos_sigma * (-1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m))
+        )
+        if (lam - lam_prev).abs() < 1e-12 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !converged {
+        fail .ConvergenceFailed
+    }
+
+    let u_sq = cos_sq_alpha * (a_axis * a_axis - b_axis * b_axis) / (b_axis * b_axis)
+    let big_a = 1.0 + (u_sq / 16384.0) * (4096.0 + u_sq * (-768.0 + u_sq * (320.0 - 175.0 * u_sq)))
+    let big_b = (u_sq / 1024.0) * (256.0 + u_sq * (-128.0 + u_sq * (74.0 - 47.0 * u_sq)))
+    let delta_sigma = big_b * sin_sigma * (
+        cos_2sigma_m + (big_b / 4.0) * (
+            cos_sigma * (-1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)
+                - (big_b / 6.0) * cos_2sigma_m * (-3.0 + 4.0 * sin_sigma * sin_sigma) * (-3.0 + 4.0 * cos_2sigma_m * cos_2sigma_m)
+        )
+    )
+    b_axis * big_a * (sigma - delta_sigma)
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "phase456_diff_runner"
+    version: "0.1.0"
+    entry: "phase456_diff_runner.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "geo_core" }
+        Dep { name: "geo_numeric" }
+        Dep { name: "geo_raster" }
+        Dep { name: "geo_crs" }
+        Dep { name: "geo_index" }
+        Dep { name: "geo_remote" }
+    ]
+}

@@ -1,0 +1,141 @@
+namespace geo_crs
+
+test "EPSG registry, unit conversions, and UTM zone selection" {
+    let wgs = crs_from_epsg(4326)?
+    assert wgs.epsg_code() == .Some(4326)
+    let wm = crs_from_epsg(3857)?
+    assert wm.epsg_code() == .Some(3857)
+    let utm48s = crs_from_epsg(32748)?
+    assert utm48s.epsg_code() == .Some(32748)
+    let utm18n = crs_from_epsg(32618)?
+    assert utm18n.epsg_code() == .Some(32618)
+
+    assert (try crs_from_epsg(99999)) is .Err(.UnknownEpsg)
+
+    assert (convert_linear(1.0, .Kilometer, .Meter) - 1000.0).abs() < 1e-12
+    assert (convert_linear(10.0, .Foot, .Meter) - 3.048).abs() < 1e-12
+    assert (convert_angular(180.0, .Degree, .Radian) - std.f64.PI).abs() < 1e-12
+
+    // Jakarta (106.8456, -6.2088) -> UTM 48S (EPSG:32748)
+    assert utm_zone_for_lon(106.8456)? == 48
+    assert utm_epsg_for_lon_lat(106.8456, -6.2088)? == 32748
+    // New York (-74.006, 40.7128) -> UTM 18N (EPSG:32618)
+    assert utm_epsg_for_lon_lat(-74.006, 40.7128)? == 32618
+}
+
+test "WGS84 <-> Web Mercator exact origin and roundtrip" {
+    let o = wgs84_to_web_mercator(0.0, 0.0)?
+    assert o.x == 0.0 && o.y == 0.0
+    let o_back = web_mercator_to_wgs84(0.0, 0.0)?
+    assert o_back.x == 0.0 && o_back.y == 0.0
+
+    let pts: [(f64, f64); 4] = [
+        (106.8456, -6.2088),
+        (-74.006, 40.7128),
+        (139.6917, 35.6895),
+        (-180.0, 85.05112877980659),
+    ]
+    for i in 0..pts.len() {
+        let (lon, lat) = pts[i]
+        let m = wgs84_to_web_mercator(lon, lat)?
+        let r = web_mercator_to_wgs84(m.x, m.y)?
+        assert (r.x - lon).abs() < 1e-11
+        assert (r.y - lat).abs() < 1e-11
+    }
+
+    assert (try wgs84_to_web_mercator(0.0, 89.0)) is .Err(.DomainOutOfRange)
+    assert (try wgs84_to_web_mercator(std.f64.NAN, 0.0)) is .Err(.InvalidCoordinate)
+}
+
+test "WGS84 <-> UTM N/S Krüger series, Transformer axis-order, and BBox densification" {
+    // Jakarta in UTM 48S (authoritative PROJ 9.8.1: 704207.1688564343, 9313358.339245755)
+    let jkt = wgs84_to_utm(106.8456, -6.2088, 48, false)?
+    assert (jkt.x - 704207.1688564343).abs() < 1e-4
+    assert (jkt.y - 9313358.339245755).abs() < 1e-4
+    let jkt_back = utm_to_wgs84(jkt.x, jkt.y, 48, false)?
+    assert (jkt_back.x - 106.8456).abs() < 1e-10
+    assert (jkt_back.y - (-6.2088)).abs() < 1e-10
+
+    // Direct Web Mercator -> UTM 18N chained via Transformer
+    let tx_wm_utm = Transformer.from_epsg(3857, 32618)?
+    let nyc_wm = wgs84_to_web_mercator(-74.006, 40.7128)?
+    let nyc_utm = tx_wm_utm.transform_point(nyc_wm)?
+    let nyc_direct = wgs84_to_utm(-74.006, 40.7128, 18, true)?
+    assert (nyc_utm.x - nyc_direct.x).abs() < 1e-6
+    assert (nyc_utm.y - nyc_direct.y).abs() < 1e-6
+
+    // Axis-order swap: EPSG authority NorthEast (lat, lon) -> Web Mercator EastNorth (x, y)
+    let wgs_ne = geo_core.Crs { axis_order: .NorthEast, ..geo_core.Crs.wgs84() }
+    let tx_ne = Transformer.new(wgs_ne, geo_core.Crs.web_mercator())?
+    let swapped = tx_ne.transform_point(geo_core.Coord2D { x: -6.2088, y: 106.8456 })?
+    let direct_wm = wgs84_to_web_mercator(106.8456, -6.2088)?
+    assert (swapped.x - direct_wm.x).abs() < 1e-9
+    assert (swapped.y - direct_wm.y).abs() < 1e-9
+
+    // Transform slice & bbox
+    let tx = Transformer.from_epsg(4326, 3857)?
+    let src_pts = [geo_core.Coord2D { x: 0.0, y: 0.0 }, geo_core.Coord2D { x: 10.0, y: 20.0 }]
+    let dst_pts = Vec.filled<geo_core.Coord2D>(2, geo_core.Coord2D { x: 0.0, y: 0.0 })
+    tx.transform_slice(src_pts, mut dst_pts.view_of_mut())?
+    assert dst_pts[0].x == 0.0 && dst_pts[1].x > 1100000.0
+
+    let bb = geo_core.BBox.new(106.0, -7.0, 107.0, -6.0)?
+    let tbb = tx.transform_bbox(bb, 8)?
+    assert tbb.min_x < tbb.max_x && tbb.min_y < tbb.max_y
+}
+
+test "Geodesic Vincenty and spherical Haversine distance" {
+    let a = geo_core.Coord2D { x: 0.0, y: 0.0 }
+    let b = geo_core.Coord2D { x: 1.0, y: 0.0 }
+    let d_geo = geodesic_distance_m(a, b, geo_core.ELLIPSOID_WGS84)?
+    // 1 degree on WGS84 equator is ~111,319.490793 m
+    assert (d_geo - 111319.490793).abs() < 0.01
+
+    let d_sph = spherical_distance_m(a, b)?
+    assert (d_sph - 111195.08).abs() < 1.0
+
+    // Same point -> 0
+    assert geodesic_distance_m(a, a, geo_core.ELLIPSOID_WGS84)? == 0.0
+    // Symmetry
+    let jkt = geo_core.Coord2D { x: 106.8456, y: -6.2088 }
+    let sgp = geo_core.Coord2D { x: 103.8198, y: 1.3521 }
+    let d1 = geodesic_distance_m(jkt, sgp, geo_core.ELLIPSOID_WGS84)?
+    let d2 = geodesic_distance_m(sgp, jkt, geo_core.ELLIPSOID_WGS84)?
+    assert (d1 - d2).abs() < 1e-6
+    assert d1 > 890000.0 && d1 < 910000.0
+}
+
+test "property: WGS84 <-> UTM roundtrip accuracy across all 60 zones" {
+    verify.property(seed: 404, trials: 120) { mut t =>
+        let zone = (t.pick(60) + 1).to_u32()
+        let northern = t.pick(2) == 1
+        let lon0 = (6 * zone.to_i64() - 183).to_f64()
+        let dlon = (t.pick(600).to_f64() / 100.0) - 3.0
+        let lon = lon0 + dlon
+        let lat_mag = (t.pick(7800).to_f64() / 100.0)
+        let lat = if northern { lat_mag } else { -lat_mag }
+        let .Ok(en) = try wgs84_to_utm(lon, lat, zone, northern) else { return false }
+        let .Ok(back) = try utm_to_wgs84(en.x, en.y, zone, northern) else { return false }
+        (back.x - lon).abs() < 1e-9 && (back.y - lat).abs() < 1e-9
+    }
+}
+
+/// Phase 4a microbenchmark: 10,000 WGS84 -> UTM Zone 48S transformations.
+pub fn bench_transform_utm_10k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 10000
+    let pts = Vec.with_capacity<geo_core.Coord2D>(n)
+    for i in 0..n {
+        pts.push(geo_core.Coord2D {
+            x: 105.0 + (i % 200).to_f64() * 0.015
+            y: -8.0 + (i / 200).to_f64() * 0.04
+        })
+    }
+    let out = Vec.filled<geo_core.Coord2D>(n, geo_core.Coord2D { x: 0.0, y: 0.0 })
+    let .Ok(tx) = try Transformer.from_epsg(4326, 32748) else { return 0 }
+    let acc: u64 = 0
+    while b.step() {
+        let .Ok(()) = try tx.transform_slice(pts.view_of(), mut out.view_of_mut()) else { return 0 }
+        acc += out.len()
+    }
+    acc
+}

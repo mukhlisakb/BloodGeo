@@ -1,0 +1,81 @@
+namespace geo_cli
+
+test "CLI end-to-end workflow: info, inspect, stats, calc, clip, translate, transform, ndvi, change-detect, drivers, benchmark" {
+    provide { std.sys.Host } {
+    let dir = std.r#test.TempDir.with_prefix("bloodgeo_cli_")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+
+    let nir_path = std.path.join(dir.path(), "nir.tif")
+    let red_path = std.path.join(dir.path(), "red.tif")
+    let ndvi_t1 = std.path.join(dir.path(), "ndvi_t1.tif")
+    let ndvi_t2 = std.path.join(dir.path(), "ndvi_t2.tif")
+    let delta_path = std.path.join(dir.path(), "delta.tif")
+    let cls_path = std.path.join(dir.path(), "classes.tif")
+    let calc_path = std.path.join(dir.path(), "calc.tif")
+    let clip_path = std.path.join(dir.path(), "clip.tif")
+    let asc_path = std.path.join(dir.path(), "out.asc")
+    let gj_in = std.path.join(dir.path(), "pts.geojson")
+    let gj_out = std.path.join(dir.path(), "pts_3857.geojson")
+    let wkt_out = std.path.join(dir.path(), "pts.wkt")
+
+    // Prepare synthetic 8x8 rasters in EPSG:3857
+    let gt = geo_core.AffineTransform.north_up(500000.0, 9300000.0, 10.0, 10.0)?
+    let nd = geo_core.NoData.Float(-9999.0)
+    let nir_v = Vec.with_capacity<f32>(64)
+    let red_v = Vec.with_capacity<f32>(64)
+    let t2_v = Vec.with_capacity<f32>(64)
+    for i in 0..64 {
+        nir_v.push(0.60f32 + (i % 4).to_f32() * 0.05f32)
+        red_v.push(0.10f32 + (i % 2).to_f32() * 0.05f32)
+        t2_v.push(if i < 16 { 0.20f32 } else { 0.72f32 })
+    }
+    let r_nir = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), geo_raster.RasterBand.from_f32(1, 8, 8, move nir_v, nd)?)?
+    let r_red = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), geo_raster.RasterBand.from_f32(1, 8, 8, move red_v, nd)?)?
+    let r_t2 = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), geo_raster.RasterBand.from_f32(1, 8, 8, move t2_v, nd)?)?
+    let wopts = geo_io.GeoTiffWriteOptions.default()
+    geo_io.write_geotiff(nir_path, r_nir, wopts)?
+    geo_io.write_geotiff(red_path, r_red, wopts)?
+    geo_io.write_geotiff(ndvi_t2, r_t2, wopts)?
+
+    // Prepare GeoJSON point file
+    let fc = geo_vector.FeatureCollection.new(geo_core.Crs.wgs84())
+    let f1 = geo_vector.Feature.new(.Some(geo_geometry.Geometry.point(106.8456, -6.2088)?))
+    f1.set_prop("city", .Str("Jakarta"))
+    fc.push(move f1)
+    geo_io.write_geojson(gj_in, fc)?
+
+    provide { std.tasks.PoolTasks } {
+        assert run_cli(["--version"]) == 0
+        assert run_cli(["drivers", "--json"]) == 0
+        assert run_cli(["info", nir_path.clone(), "--json"]) == 0
+        assert run_cli(["inspect", nir_path.clone(), "--json"]) == 0
+        assert run_cli(["info", gj_in.clone(), "--json"]) == 0
+        assert run_cli(["stats", nir_path.clone(), "--json"]) == 0
+        assert run_cli(["calc", "--a", nir_path.clone(), "--b", red_path.clone(), "--op", "add", "-o", calc_path.clone(), "--json"]) == 0
+        assert run_cli(["clip", nir_path.clone(), clip_path.clone(), "--bbox", "500020,9299940,500060,9299980", "--json"]) == 0
+        assert run_cli(["translate", nir_path.clone(), asc_path.clone(), "--json"]) == 0
+        assert run_cli(["translate", gj_in.clone(), wkt_out.clone(), "--json"]) == 0
+        assert run_cli(["transform", "--from", "4326", "--to", "3857", "--point", "106.8456,-6.2088", "--json"]) == 0
+        assert run_cli(["transform", "--from", "4326", "--to", "3857", "--in", gj_in.clone(), "-o", gj_out.clone(), "--json"]) == 0
+        assert run_cli(["ndvi", "--nir", nir_path.clone(), "--red", red_path.clone(), "-o", ndvi_t1.clone(), "--json"]) == 0
+        assert run_cli(["change-detect", ndvi_t1.clone(), ndvi_t2.clone(), "-o", delta_path.clone(), "--classes", cls_path.clone(), "--threshold", "0.2", "--json"]) == 0
+        assert run_cli(["benchmark", "--json"]) == 0
+
+        // Invalid command returns usage exit code 2
+        assert run_cli(["nonexistent-cmd"]) == 2
+    }
+
+    // Verify generated outputs exist and parse cleanly
+    let lim = geo_core.ParseLimits.default()
+    let clipped = geo_io.read_geotiff(clip_path, lim)?
+    assert clipped.width == 4 && clipped.height == 4
+    let ndvi_loaded = geo_io.read_geotiff(ndvi_t1, lim)?
+    assert ndvi_loaded.width == 8 && ndvi_loaded.height == 8
+    let cls_loaded = geo_io.read_geotiff(cls_path, lim)?
+    assert cls_loaded.bands[0].dtype() == .UInt8
+    let fc_3857 = geo_io.read_geojson(gj_out, lim)?
+    assert fc_3857.len() == 1
+    assert std.sys.Fs.exists(asc_path)?
+    assert std.sys.Fs.exists(wkt_out)?
+    }
+}

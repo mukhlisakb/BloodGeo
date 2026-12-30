@@ -1,0 +1,101 @@
+namespace geo_remote
+
+test "Spectral indices: NDVI, NDWI, MNDWI, NDBI, NBR, BSI, SAVI, EVI and NoData safety" {
+    let nd = geo_core.NoData.Float(-9999.0)
+    // 2x2 synthetic surface reflectance chips [0, 1] with pixel 3 = zero/NoData edge case
+    let blue = geo_raster.RasterBand.from_f32(1, 2, 2, [0.05f32, 0.10f32, 0.08f32, -9999.0f32], nd)?
+    let green = geo_raster.RasterBand.from_f32(2, 2, 2, [0.08f32, 0.25f32, 0.12f32, 0.0f32], nd)?
+    let red = geo_raster.RasterBand.from_f32(3, 2, 2, [0.06f32, 0.08f32, 0.25f32, 0.0f32], nd)?
+    let nir = geo_raster.RasterBand.from_f32(4, 2, 2, [0.54f32, 0.05f32, 0.20f32, 0.0f32], nd)?
+    let swir1 = geo_raster.RasterBand.from_f32(5, 2, 2, [0.18f32, 0.03f32, 0.35f32, 0.0f32], nd)?
+    let swir2 = geo_raster.RasterBand.from_f32(6, 2, 2, [0.09f32, 0.02f32, 0.28f32, 0.0f32], nd)?
+
+    // NDVI: px0 = (0.54-0.06)/(0.54+0.06) = 0.8; px3 = 0/0 -> masked NoData
+    let b_ndvi = ndvi(nir, red)?
+    assert (b_ndvi.get_f64(0, 0)? - 0.8).abs() < 1e-6
+    assert !b_ndvi.is_valid_at(3)?
+
+    // NDWI: px1 (water) = (0.25-0.05)/(0.25+0.05) = 2/3
+    let b_ndwi = ndwi(green, nir)?
+    assert (b_ndwi.get_f64(0, 1)? - (2.0 / 3.0)).abs() < 1e-6
+
+    // MNDWI: px1 = (0.25-0.03)/(0.25+0.03) = 22/28
+    let b_mndwi = mndwi(green, swir1)?
+    assert (b_mndwi.get_f64(0, 1)? - (22.0 / 28.0)).abs() < 1e-6
+
+    // NDBI: px2 (built-up) = (0.35-0.20)/(0.35+0.20) = 15/55
+    let b_ndbi = ndbi(swir1, nir)?
+    assert (b_ndbi.get_f64(1, 0)? - (15.0 / 55.0)).abs() < 1e-6
+
+    // NBR: px0 = (0.54-0.09)/(0.54+0.09) = 45/63
+    let b_nbr = nbr(nir, swir2)?
+    assert (b_nbr.get_f64(0, 0)? - (45.0 / 63.0)).abs() < 1e-6
+
+    // BSI: px2 = ((0.35+0.25)-(0.20+0.08))/((0.35+0.25)+(0.20+0.08)) = 0.32/0.88
+    let b_bsi = bsi(swir1, red, nir, blue)?
+    assert (b_bsi.get_f64(1, 0)? - (0.32 / 0.88)).abs() < 1e-6
+    assert !b_bsi.is_valid_at(3)?
+
+    // SAVI (L=0.5): px0 = 1.5 * (0.54-0.06)/(0.54+0.06+0.5) = 0.72/1.1
+    let b_savi = savi(nir, red, 0.5)?
+    assert (b_savi.get_f64(0, 0)? - (0.72 / 1.1)).abs() < 1e-6
+
+    // EVI: px0 = 2.5 * (0.54-0.06)/(0.54 + 6*0.06 - 7.5*0.05 + 1.0) = 1.2 / 1.525
+    let b_evi = evi(nir, red, blue)?
+    assert (b_evi.get_f64(0, 0)? - (1.2 / 1.525)).abs() < 1e-6
+    assert !b_evi.is_valid_at(3)?
+}
+
+test "Multitemporal change detection: delta, classification, and CRS/grid mismatch guards" {
+    let gt = geo_core.AffineTransform.north_up(500000.0, 9300000.0, 10.0, 10.0)?
+    let nd = geo_core.NoData.Float(-9999.0)
+    // 4 pixels: decrease (-0.4), stable (+0.05), increase (+0.35), nodata
+    let b_before = geo_raster.RasterBand.from_f32(1, 2, 2, [0.70f32, 0.40f32, 0.20f32, -9999.0f32], nd)?
+    let b_after = geo_raster.RasterBand.from_f32(1, 2, 2, [0.30f32, 0.45f32, 0.55f32, 0.50f32], nd)?
+    let r_before = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), move b_before)?
+    let r_after = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), move b_after)?
+
+    let opts = ChangeDetectOptions.symmetric(0.2)?
+    let res = detect_index_change(r_before, r_after, opts)?
+    assert res.summary.total_pixels == 4
+    assert res.summary.valid_pixels == 3
+    assert res.summary.nodata_pixels == 1
+    assert res.summary.decrease_pixels == 1
+    assert res.summary.stable_pixels == 1
+    assert res.summary.increase_pixels == 1
+    assert (res.summary.mean_delta - 0.0).abs() < 1e-5
+    assert (res.delta.bands[0].get_f64(0, 0)? - (-0.4)).abs() < 1e-5
+    assert res.classes.bands[0].get_f64(0, 0)? == CHANGE_DECREASE.to_f64()
+    assert res.classes.bands[0].get_f64(0, 1)? == CHANGE_STABLE.to_f64()
+    assert res.classes.bands[0].get_f64(1, 0)? == CHANGE_INCREASE.to_f64()
+    assert res.classes.bands[0].get_f64(1, 1)? == CHANGE_NODATA.to_f64()
+
+    // CRS mismatch must fail loudly (never silently compare misaligned rasters)
+    let b_wrong_crs = geo_raster.RasterBand.from_f32(1, 2, 2, [0.3f32, 0.4f32, 0.5f32, 0.6f32], nd)?
+    let r_wrong_crs = geo_raster.Raster.single_band(gt, geo_core.Crs.wgs84(), move b_wrong_crs)?
+    assert (try detect_index_change(r_before, r_wrong_crs, opts)) is .Err(.CrsMismatch)
+    assert (try ndvi_rasters(r_before, r_wrong_crs)) is .Err(.CrsMismatch)
+}
+
+test "property: NDVI is strictly bounded in [-1, 1] for non-negative reflectance" {
+    verify.property(seed: 606, trials: 100) { mut t =>
+        let n: u64 = 16
+        let nir_v = Vec.with_capacity<f32>(n)
+        let red_v = Vec.with_capacity<f32>(n)
+        for _i in 0..n {
+            nir_v.push(t.pick(1001).to_f32() / 1000.0f32)
+            red_v.push(t.pick(1001).to_f32() / 1000.0f32)
+        }
+        let .Ok(bn) = try geo_raster.RasterBand.from_f32(1, 4, 4, move nir_v, .None) else { return false }
+        let .Ok(br) = try geo_raster.RasterBand.from_f32(1, 4, 4, move red_v, .None) else { return false }
+        let .Ok(out) = try ndvi(bn, br) else { return false }
+        for i in 0..n {
+            let .Ok(ok) = try out.is_valid_at(i) else { return false }
+            if ok {
+                let .Ok(v) = try out.data.get_f64(i) else { return false }
+                if v < -1.000001 || v > 1.000001 { return false }
+            }
+        }
+        true
+    }
+}

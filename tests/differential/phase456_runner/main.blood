@@ -1,0 +1,297 @@
+namespace phase456_diff_runner
+
+@derive(Copy, std.Json)
+pub struct WmCase {
+    pub lon: f64
+    pub lat: f64
+    pub mx: f64
+    pub my: f64
+    pub back_lon: f64
+    pub back_lat: f64
+}
+
+@derive(Copy, std.Json)
+pub struct UtmCase {
+    pub epsg: u32
+    pub lon: f64
+    pub lat: f64
+    pub easting: f64
+    pub northing: f64
+    pub back_lon: f64
+    pub back_lat: f64
+}
+
+@derive(Copy, std.Json)
+pub struct GeodCase {
+    pub lon1: f64
+    pub lat1: f64
+    pub lon2: f64
+    pub lat2: f64
+    pub dist_m: f64
+}
+
+@derive(std.Json)
+pub struct IndexQueryCase {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub str_ids: Vec<u64>
+    pub rtree_ids: Vec<u64>
+    pub nn_ids: Vec<u64>
+    pub nn_dists: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct Phase456Report {
+    pub wm_cases: Vec<WmCase>
+    pub utm_cases: Vec<UtmCase>
+    pub geod_cases: Vec<GeodCase>
+    pub index_queries: Vec<IndexQueryCase>
+    pub ndvi: Vec<f64>
+    pub ndwi: Vec<f64>
+    pub mndwi: Vec<f64>
+    pub ndbi: Vec<f64>
+    pub nbr: Vec<f64>
+    pub bsi: Vec<f64>
+    pub savi: Vec<f64>
+    pub evi: Vec<f64>
+    pub change_delta: Vec<f64>
+    pub change_classes: Vec<u64>
+    pub change_dec: u64
+    pub change_stab: u64
+    pub change_inc: u64
+    pub change_nd: u64
+    pub change_mean: f64
+}
+
+priv fn band_to_f64_vec(b: geo_raster.RasterBand) -> Vec<f64> fails { geo_core.GeoError } {
+    let n = b.pixel_count()
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        if b.is_valid_at(i)? {
+            out.push(b.data.get_f64(i)?)
+        } else {
+            out.push(-9999.0)
+        }
+    }
+    out
+}
+
+priv fn build_report() -> Phase456Report fails { geo_core.GeoError, geo_crs.CrsError } {
+    // 1. EPSG:4326 <-> EPSG:3857 cases
+    let wm_pts: [(f64, f64); 8] = [
+        (0.0, 0.0),
+        (106.8456, -6.2088),
+        (-74.006, 40.7128),
+        (139.6917, 35.6895),
+        (151.2093, -33.8688),
+        (-0.1276, 51.5072),
+        (-122.4194, 37.7749),
+        (179.5, -80.0),
+    ]
+    let tx_to_wm = geo_crs.Transformer.from_epsg(4326, 3857)?
+    let tx_from_wm = geo_crs.Transformer.from_epsg(3857, 4326)?
+    let wm_cases = Vec.with_capacity<WmCase>(wm_pts.len())
+    for i in 0..wm_pts.len() {
+        let (lon, lat) = wm_pts[i]
+        let m = tx_to_wm.transform_point(geo_core.Coord2D { x: lon, y: lat })?
+        let b = tx_from_wm.transform_point(m)?
+        wm_cases.push(WmCase { lon, lat, mx: m.x, my: m.y, back_lon: b.x, back_lat: b.y })
+    }
+
+    // 2. EPSG:4326 <-> UTM N/S across 6 global zones
+    let utm_pts: [(u32, f64, f64); 6] = [
+        (32748u32, 106.8456, -6.2088),
+        (32618u32, -74.006, 40.7128),
+        (32633u32, 13.405, 52.52),
+        (32654u32, 139.6917, 35.6895),
+        (32756u32, 151.2093, -33.8688),
+        (32610u32, -122.4194, 37.7749),
+    ]
+    let utm_cases = Vec.with_capacity<UtmCase>(utm_pts.len())
+    for i in 0..utm_pts.len() {
+        let (epsg, lon, lat) = utm_pts[i]
+        let tf = geo_crs.Transformer.from_epsg(4326, epsg)?
+        let ti = geo_crs.Transformer.from_epsg(epsg, 4326)?
+        let en = tf.transform_point(geo_core.Coord2D { x: lon, y: lat })?
+        let bk = ti.transform_point(en)?
+        utm_cases.push(UtmCase { epsg, lon, lat, easting: en.x, northing: en.y, back_lon: bk.x, back_lat: bk.y })
+    }
+
+    // 3. WGS84 ellipsoidal geodesic distances (Vincenty)
+    let geod_pairs: [(f64, f64, f64, f64); 6] = [
+        (0.0, 0.0, 1.0, 0.0),
+        (106.8456, -6.2088, 103.8198, 1.3521),
+        (-74.006, 40.7128, -0.1276, 51.5072),
+        (139.6917, 35.6895, 151.2093, -33.8688),
+        (-21.9426, 64.1466, 18.4241, -33.9249),
+        (106.8456, -6.2088, 106.8465, -6.2088),
+    ]
+    let geod_cases = Vec.with_capacity<GeodCase>(geod_pairs.len())
+    for i in 0..geod_pairs.len() {
+        let (lo1, la1, lo2, la2) = geod_pairs[i]
+        let d = geo_crs.geodesic_distance_m(
+            geo_core.Coord2D { x: lo1, y: la1 },
+            geo_core.Coord2D { x: lo2, y: la2 },
+            geo_core.ELLIPSOID_WGS84,
+        )?
+        geod_cases.push(GeodCase { lon1: lo1, lat1: la1, lon2: lo2, lat2: la2, dist_m: d })
+    }
+
+    // 4. Spatial indexing: 500 deterministic boxes in StrTree and dynamic RTree
+    let entries = Vec.with_capacity<geo_index.IndexEntry>(500)
+    let rt = geo_index.RTree.new(12)
+    for i in 0..500 {
+        let x = ((i * 37 + 11) % 200).to_f64() * 0.5
+        let y = ((i * 53 + 7) % 200).to_f64() * 0.5
+        let w = ((i % 7) + 1).to_f64() * 0.75
+        let h = ((i % 5) + 1).to_f64() * 0.75
+        let ent = geo_index.IndexEntry {
+            bounds: geo_core.BBox { min_x: x, min_y: y, max_x: x + w, max_y: y + h }
+            id: i
+        }
+        entries.push(ent)
+        rt.insert(ent)
+    }
+    let st = geo_index.StrTree.build(entries.view_of(), 12)
+    let qboxes: [(f64, f64, f64, f64); 6] = [
+        (10.0, 10.0, 25.0, 25.0),
+        (50.0, 40.0, 75.0, 65.0),
+        (0.0, 0.0, 5.0, 5.0),
+        (80.0, 80.0, 105.0, 105.0),
+        (33.2, 17.8, 41.9, 29.4),
+        (120.0, 120.0, 130.0, 130.0),
+    ]
+    let index_queries = Vec.with_capacity<IndexQueryCase>(qboxes.len())
+    for i in 0..qboxes.len() {
+        let (x0, y0, x1, y1) = qboxes[i]
+        let qb = geo_core.BBox { min_x: x0, min_y: y0, max_x: x1, max_y: y1 }
+        let s_ids = Vec.new<u64>()
+        st.search_bbox(qb, mut s_ids)
+        s_ids.sort()
+        let r_ids = Vec.new<u64>()
+        rt.search_bbox(qb, mut r_ids)
+        r_ids.sort()
+        let center = geo_core.Coord2D { x: 0.5 * (x0 + x1), y: 0.5 * (y0 + y1) }
+        let nn = st.nearest_k(center, 5)
+        let nn_ids = Vec.with_capacity<u64>(nn.len())
+        let nn_dists = Vec.with_capacity<f64>(nn.len())
+        for k in 0..nn.len() {
+            nn_ids.push(nn[k].id)
+            nn_dists.push(nn[k].distance_sq)
+        }
+        index_queries.push(IndexQueryCase {
+            min_x: x0, min_y: y0, max_x: x1, max_y: y1
+            str_ids: s_ids, rtree_ids: r_ids, nn_ids, nn_dists
+        })
+    }
+
+    // 5. Remote sensing spectral indices & change detection (8x8 chip)
+    let nd = geo_core.NoData.Float(-9999.0)
+    let blue_v = Vec.with_capacity<f32>(64)
+    let green_v = Vec.with_capacity<f32>(64)
+    let red_v = Vec.with_capacity<f32>(64)
+    let nir_v = Vec.with_capacity<f32>(64)
+    let swir1_v = Vec.with_capacity<f32>(64)
+    let swir2_v = Vec.with_capacity<f32>(64)
+    let after_ndvi_v = Vec.with_capacity<f32>(64)
+
+    for i in 0..64 {
+        if i == 0 {
+            blue_v.push(0.0f32)
+            green_v.push(0.0f32)
+            red_v.push(0.0f32)
+            nir_v.push(0.0f32)
+            swir1_v.push(0.0f32)
+            swir2_v.push(0.0f32)
+            after_ndvi_v.push(0.2f32)
+        } else if i == 17 {
+            blue_v.push(-9999.0f32)
+            green_v.push(0.15f32)
+            red_v.push(-9999.0f32)
+            nir_v.push(0.50f32)
+            swir1_v.push(0.20f32)
+            swir2_v.push(0.10f32)
+            after_ndvi_v.push(-9999.0f32)
+        } else {
+            let fi = i.to_f64()
+            blue_v.push((0.03 + (i % 7).to_f64() * 0.015).to_f32())
+            green_v.push((0.05 + (i % 9).to_f64() * 0.025).to_f32())
+            red_v.push((0.04 + (i % 11).to_f64() * 0.028).to_f32())
+            nir_v.push((0.12 + (i % 13).to_f64() * 0.055).to_f32())
+            swir1_v.push((0.08 + (i % 8).to_f64() * 0.042).to_f32())
+            swir2_v.push((0.04 + (i % 6).to_f64() * 0.038).to_f32())
+            after_ndvi_v.push((0.40 + std.f64.sin(fi * 0.35) * 0.35).to_f32())
+        }
+    }
+
+    let b_blue = geo_raster.RasterBand.from_f32(1, 8, 8, move blue_v, nd)?
+    let b_green = geo_raster.RasterBand.from_f32(2, 8, 8, move green_v, nd)?
+    let b_red = geo_raster.RasterBand.from_f32(3, 8, 8, move red_v, nd)?
+    let b_nir = geo_raster.RasterBand.from_f32(4, 8, 8, move nir_v, nd)?
+    let b_swir1 = geo_raster.RasterBand.from_f32(5, 8, 8, move swir1_v, nd)?
+    let b_swir2 = geo_raster.RasterBand.from_f32(6, 8, 8, move swir2_v, nd)?
+
+    let r_ndvi = geo_remote.ndvi(b_nir, b_red)?
+    let r_ndwi = geo_remote.ndwi(b_green, b_nir)?
+    let r_mndwi = geo_remote.mndwi(b_green, b_swir1)?
+    let r_ndbi = geo_remote.ndbi(b_swir1, b_nir)?
+    let r_nbr = geo_remote.nbr(b_nir, b_swir2)?
+    let r_bsi = geo_remote.bsi(b_swir1, b_red, b_nir, b_blue)?
+    let r_savi = geo_remote.savi(b_nir, b_red, 0.5)?
+    let r_evi = geo_remote.evi(b_nir, b_red, b_blue)?
+
+    let gt = geo_core.AffineTransform.north_up(500000.0, 9300000.0, 10.0, 10.0)?
+    let before_r = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), r_ndvi.clone())?
+    let after_b = geo_raster.RasterBand.from_f32(1, 8, 8, move after_ndvi_v, nd)?
+    let after_r = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), move after_b)?
+    let ch_opts = geo_remote.ChangeDetectOptions.symmetric(0.2)?
+    let ch = geo_remote.detect_index_change(before_r, after_r, ch_opts)?
+
+    let ch_cls = Vec.with_capacity<u64>(64)
+    for i in 0..64 {
+        ch_cls.push(ch.classes.bands[0].data.get_f64(i)?.to_u64())
+    }
+
+    Phase456Report {
+        wm_cases
+        utm_cases
+        geod_cases
+        index_queries
+        ndvi: band_to_f64_vec(r_ndvi)?
+        ndwi: band_to_f64_vec(r_ndwi)?
+        mndwi: band_to_f64_vec(r_mndwi)?
+        ndbi: band_to_f64_vec(r_ndbi)?
+        nbr: band_to_f64_vec(r_nbr)?
+        bsi: band_to_f64_vec(r_bsi)?
+        savi: band_to_f64_vec(r_savi)?
+        evi: band_to_f64_vec(r_evi)?
+        change_delta: band_to_f64_vec(ch.delta.bands[0])?
+        change_classes: ch_cls
+        change_dec: ch.summary.decrease_pixels
+        change_stab: ch.summary.stable_pixels
+        change_inc: ch.summary.increase_pixels
+        change_nd: ch.summary.nodata_pixels
+        change_mean: ch.summary.mean_delta
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let rep = build_report()?
+        let json = std.json.encode(rep)
+        std.sys.Stdio.write_out("$json\n")?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("phase456_diff_runner sys error: $kind")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("phase456_diff_runner error")
+            let _ = e
+            1
+        }
+    }
+}

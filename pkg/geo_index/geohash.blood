@@ -1,0 +1,94 @@
+namespace geo_index
+
+const GEOHASH_BASE32: [u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz"
+
+/// Encodes `(lon_deg, lat_deg)` into a base32 Geohash of length `precision` in `1..=12`.
+pub fn geohash_encode(lon_deg: f64, lat_deg: f64, precision: u32) -> str fails { geo_core.GeoError } {
+    if precision < 1 || precision > 12 {
+        fail .InvalidArgument
+    }
+    if !lon_deg.is_finite() || !lat_deg.is_finite() || lon_deg < -180.0 || lon_deg > 180.0 || lat_deg < -90.0 || lat_deg > 90.0 {
+        fail .InvalidCoordinate
+    }
+    let min_lon = -180.0
+    let max_lon = 180.0
+    let min_lat = -90.0
+    let max_lat = 90.0
+    let is_lon = true
+    let bit: u32 = 0
+    let ch: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(precision.to_u64())
+
+    while out.len() < precision.to_u64() {
+        if is_lon {
+            let mid = 0.5 * (min_lon + max_lon)
+            if lon_deg >= mid {
+                ch = (ch << 1) | 1
+                min_lon = mid
+            } else {
+                ch = ch << 1
+                max_lon = mid
+            }
+        } else {
+            let mid = 0.5 * (min_lat + max_lat)
+            if lat_deg >= mid {
+                ch = (ch << 1) | 1
+                min_lat = mid
+            } else {
+                ch = ch << 1
+                max_lat = mid
+            }
+        }
+        is_lon = !is_lon
+        bit += 1
+        if bit == 5 {
+            out.push_byte(GEOHASH_BASE32[ch])
+            bit = 0
+            ch = 0
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => fail .InvalidArgument
+    }
+}
+
+priv fn geohash_char_val(c: u8) -> Option<u8> {
+    for i in 0..32 {
+        if GEOHASH_BASE32[i] == c {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+/// Decodes a base32 Geohash string into its exact WGS84 bounding box.
+pub fn geohash_decode_bbox(hash: str) -> geo_core.BBox fails { geo_core.GeoError } {
+    let bytes: [u8] = hash
+    if bytes.is_empty() || bytes.len() > 12 {
+        fail .InvalidArgument
+    }
+    let min_lon: f64 = -180.0
+    let max_lon: f64 = 180.0
+    let min_lat: f64 = -90.0
+    let max_lat: f64 = 90.0
+    let is_lon = true
+
+    for i in 0..bytes.len() {
+        let .Some(val) = geohash_char_val(bytes[i]) else { fail .InvalidArgument }
+        for b in 0..5 {
+            let shift: u8 = (4u64 - b).to_u8()
+            let mask: u8 = 1u8 << shift
+            let bit_set = (val & mask) != 0
+            if is_lon {
+                let mid = 0.5 * (min_lon + max_lon)
+                if bit_set { min_lon = mid } else { max_lon = mid }
+            } else {
+                let mid = 0.5 * (min_lat + max_lat)
+                if bit_set { min_lat = mid } else { max_lat = mid }
+            }
+            is_lon = !is_lon
+        }
+    }
+    geo_core.BBox { min_x: min_lon, min_y: min_lat, max_x: max_lon, max_y: max_lat }
+}

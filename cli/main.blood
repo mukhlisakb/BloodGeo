@@ -1,0 +1,1163 @@
+namespace geo_cli
+
+pub const VERSION: str = "0.1.0"
+
+// ============================================================================
+// Typed CLI JSON Output DTOs (@derive(std.Json))
+// ============================================================================
+
+@derive(std.Json)
+priv struct RasterInfoJson {
+    driver: str
+    path: str
+    width: u64
+    height: u64
+    bands: u64
+    dtype: str
+    crs: str
+    epsg: Option<u32>
+    min_x: f64
+    min_y: f64
+    max_x: f64
+    max_y: f64
+    pixel_size_x: f64
+    pixel_size_y: f64
+    nodata: str
+}
+
+@derive(std.Json)
+priv struct GeoTiffInspectJson {
+    driver: str
+    path: str
+    endian: str
+    width: u64
+    height: u64
+    bands: u64
+    dtype: str
+    compression: str
+    tiled: bool
+    chunk_width: u64
+    chunk_height: u64
+    chunk_count: u64
+    predictor: u16
+    crs: str
+    epsg: Option<u32>
+    nodata: str
+}
+
+@derive(std.Json)
+priv struct VectorInfoJson {
+    driver: str
+    path: str
+    feature_count: u64
+    crs: str
+    has_bbox: bool
+    min_x: f64
+    min_y: f64
+    max_x: f64
+    max_y: f64
+    geometry_types: Vec<str>
+    property_keys: Vec<str>
+}
+
+@derive(std.Json)
+priv struct BandStatsJson {
+    band: u32
+    count: u64
+    nodata_count: u64
+    min: f64
+    max: f64
+    mean: f64
+    std_pop: f64
+    std_sample: f64
+    p25: f64
+    p50: f64
+    p75: f64
+}
+
+@derive(std.Json)
+priv struct RasterStatsJson {
+    path: str
+    width: u64
+    height: u64
+    bands: Vec<BandStatsJson>
+}
+
+@derive(Copy, std.Json)
+priv struct TransformPointJson {
+    from_epsg: u32
+    to_epsg: u32
+    in_x: f64
+    in_y: f64
+    out_x: f64
+    out_y: f64
+}
+
+@derive(std.Json)
+priv struct WriteSummaryJson {
+    command: str
+    output: str
+    width: u64
+    height: u64
+    bands: u64
+    valid_pixels: u64
+    nodata_pixels: u64
+}
+
+@derive(std.Json)
+priv struct ChangeSummaryJson {
+    command: str
+    delta_output: str
+    classes_output: Option<str>
+    threshold: f64
+    total_pixels: u64
+    valid_pixels: u64
+    nodata_pixels: u64
+    decrease_pixels: u64
+    stable_pixels: u64
+    increase_pixels: u64
+    mean_delta: f64
+    min_delta: f64
+    max_delta: f64
+}
+
+@derive(std.Json)
+priv struct BenchCaseJson {
+    name: str
+    items: u64
+    elapsed_ms: f64
+    items_per_sec: f64
+}
+
+@derive(std.Json)
+priv struct BenchReportJson {
+    version: str
+    benchmarks: Vec<BenchCaseJson>
+}
+
+@derive(std.Json)
+priv struct DriverJson {
+    short_name: str
+    long_name: str
+    can_read: bool
+    can_write: bool
+    supports_crs: bool
+    supports_compression: bool
+    is_native: bool
+}
+
+// ============================================================================
+// CLI Error & Helpers
+// ============================================================================
+
+@derive(Eq, Show)
+priv enum CliError {
+    Usage(str)
+    Runtime(str)
+}
+
+priv fn println_out(s: str) -> () needs { std.sys.Stdio } fails { CliError } {
+    try { std.sys.Stdio.write_out("$s\n")? } catch {
+        std.sys.IoError { kind, .. } => fail .Runtime("stdout write failed: $kind")
+    }
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flag_value(args: [str], flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn flag_value_two(args: [str], f1: str, f2: str) -> Option<str> {
+    if flag_value(args, f1) is .Some(v) {
+        .Some(v)
+    } else {
+        flag_value(args, f2)
+    }
+}
+
+priv fn collect_positionals(args: [str], value_flags: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("-") {
+            let takes_val = for k in 0..value_flags.len() {
+                if a == value_flags[k] {
+                    break true
+                }
+            } else {
+                false
+            }
+            if takes_val {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            out.push(a.clone())
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn parse_u32_arg(s: str, label: str) -> u32 fails { CliError } {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail .Usage("invalid integer for $label: $s")
+        std.Overflow => fail .Usage("integer overflow for $label: $s")
+    }
+    if v > std.u32.MAX.to_u64() {
+        fail .Usage("value out of u32 range for $label: $s")
+    }
+    v.to_u32()
+}
+
+priv fn parse_f64_arg(s: str, label: str) -> f64 fails { CliError } {
+    let v = try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => fail .Usage("invalid number for $label: $s")
+    }
+    if !v.is_finite() {
+        fail .Usage("non-finite number for $label: $s")
+    }
+    v
+}
+
+priv fn parse_pair_f64(s: str, label: str) -> (f64, f64) fails { CliError } {
+    let parts = s.split(",")
+    if parts.len() != 2 {
+        fail .Usage("expected two comma-separated values for $label, got: $s")
+    }
+    (parse_f64_arg(parts[0].trim(), label)?, parse_f64_arg(parts[1].trim(), label)?)
+}
+
+priv fn parse_bbox_arg(s: str) -> geo_core.BBox fails { CliError } {
+    let parts = s.split(",")
+    if parts.len() != 4 {
+        fail .Usage("expected --bbox minx,miny,maxx,maxy, got: $s")
+    }
+    let min_x = parse_f64_arg(parts[0].trim(), "minx")?
+    let min_y = parse_f64_arg(parts[1].trim(), "miny")?
+    let max_x = parse_f64_arg(parts[2].trim(), "maxx")?
+    let max_y = parse_f64_arg(parts[3].trim(), "maxy")?
+    try { geo_core.BBox.new(min_x, min_y, max_x, max_y)? } catch {
+        e => fail .Usage("invalid bbox: $e")
+    }
+}
+
+priv fn nodata_label(nd: geo_core.NoData) -> str {
+    match nd {
+        .None => "none"
+        .Float(v) => "$v"
+        .Int(v) => "$v"
+        .UInt(v) => "$v"
+    }
+}
+
+priv fn dtype_label(dt: geo_core.DType) -> str {
+    match dt {
+        .UInt8 => "UInt8"
+        .Int8 => "Int8"
+        .UInt16 => "UInt16"
+        .Int16 => "Int16"
+        .UInt32 => "UInt32"
+        .Int32 => "Int32"
+        .UInt64 => "UInt64"
+        .Int64 => "Int64"
+        .Float32 => "Float32"
+        .Float64 => "Float64"
+    }
+}
+
+priv fn compression_label(c: geo_io.TiffCompression) -> str {
+    match c {
+        .None => "none"
+        .PackBits => "packbits"
+        .Lzw => "lzw"
+        .Deflate => "deflate"
+        .Zstd => "zstd"
+    }
+}
+
+priv fn parse_compression(s: str) -> geo_io.TiffCompression fails { CliError } {
+    let low = std.text.ascii_lower_str(s)
+    match low {
+        "none" => .None
+        "packbits" => .PackBits
+        "lzw" => .Lzw
+        "deflate" | "zlib" => .Deflate
+        "zstd" => .Zstd
+        _ => fail .Usage("unsupported compression '$s' (expected none|packbits|lzw|deflate|zstd)")
+    }
+}
+
+priv fn geom_type_name(g: geo_geometry.Geometry) -> str {
+    match g {
+        .Point(_) => "Point"
+        .MultiPoint(_) => "MultiPoint"
+        .LineString(_) => "LineString"
+        .MultiLineString(_) => "MultiLineString"
+        .LinearRing(_) => "LinearRing"
+        .Polygon(_) => "Polygon"
+        .MultiPolygon(_) => "MultiPolygon"
+        .GeometryCollection(_) => "GeometryCollection"
+    }
+}
+
+priv fn open_raster_any(path: str, lim: geo_core.ParseLimits) -> (str, geo_raster.Raster) needs { std.sys.Fs } fails { CliError } {
+    let drv = geo_io.detect_driver_path(path)
+    match drv {
+        .Some(.GeoTiff) => {
+            let r = try { geo_io.read_geotiff(path, lim)? } catch { e => fail .Runtime("failed reading GeoTIFF '$path': $e") }
+            ("GTiff", r)
+        }
+        .Some(.AsciiGrid) => {
+            let r = try { geo_io.read_ascii_grid(path, lim)? } catch { e => fail .Runtime("failed reading ASCII Grid '$path': $e") }
+            ("AAIGrid", r)
+        }
+        _ => fail .Usage("unsupported raster file format for '$path' (supported: .tif, .tiff, .asc, .grd)")
+    }
+}
+
+priv fn write_raster_any(path: str, r: geo_raster.Raster, opts: geo_io.GeoTiffWriteOptions) -> () needs { std.sys.Fs } fails { CliError } {
+    let drv = geo_io.detect_driver_path(path)
+    match drv {
+        .Some(.GeoTiff) => {
+            try { geo_io.write_geotiff(path, r, opts)? } catch { e => fail .Runtime("failed writing GeoTIFF '$path': $e") }
+        }
+        .Some(.AsciiGrid) => {
+            try { geo_io.write_ascii_grid(path, r)? } catch { e => fail .Runtime("failed writing ASCII Grid '$path': $e") }
+        }
+        _ => fail .Usage("unsupported raster output format for '$path' (supported: .tif, .tiff, .asc, .grd)")
+    }
+}
+
+priv fn transform_coord_seq(tx: geo_crs.Transformer, seq: geo_geometry.CoordSeq) -> geo_geometry.CoordSeq fails { CliError } {
+    let out = geo_geometry.CoordSeq.new(seq.dim)
+    for i in 0..seq.len() {
+        let c4 = try { seq.get_4d(i)? } catch { e => fail .Runtime("coord read error: $e") }
+        let tp = try { tx.transform_point(geo_core.Coord2D { x: c4.x, y: c4.y })? } catch { e => fail .Runtime("transform error: $e") }
+        let nc = geo_core.Coord4D { x: tp.x, y: tp.y, z: c4.z, m: c4.m }
+        try { out.push_4d(nc)? } catch { e => fail .Runtime("coord push error: $e") }
+    }
+    out
+}
+
+priv fn transform_geometry(tx: geo_crs.Transformer, g: geo_geometry.Geometry) -> geo_geometry.Geometry fails { CliError } {
+    match g {
+        .Point(p) => {
+            if p.coord is .Some(c) {
+                let tp = try { tx.transform_point(geo_core.Coord2D { x: c.x, y: c.y })? } catch { e => fail .Runtime("transform error: $e") }
+                .Point(geo_geometry.Point { coord: .Some(geo_core.Coord4D { x: tp.x, y: tp.y, z: c.z, m: c.m }), dim: p.dim })
+            } else {
+                .Point(p)
+            }
+        }
+        .MultiPoint(mp) => .MultiPoint(geo_geometry.MultiPoint { coords: transform_coord_seq(tx, mp.coords)? })
+        .LineString(ls) => .LineString(geo_geometry.LineString { coords: transform_coord_seq(tx, ls.coords)? })
+        .LinearRing(lr) => {
+            let seq = transform_coord_seq(tx, lr.coords)?
+            let ring = try { geo_geometry.LinearRing.from_coords(move seq)? } catch { e => fail .Runtime("ring error: $e") }
+            .LinearRing(move ring)
+        }
+        .MultiLineString(mls) => {
+            let parts = Vec.with_capacity<geo_geometry.CoordSeq>(mls.parts.len())
+            for i in 0..mls.parts.len() {
+                parts.push(transform_coord_seq(tx, mls.parts[i])?)
+            }
+            .MultiLineString(geo_geometry.MultiLineString { parts, dim: mls.dim })
+        }
+        .Polygon(poly) => {
+            if poly.is_empty() {
+                .Polygon(geo_geometry.Polygon.empty(poly.dim))
+            } else {
+                let ext_seq = transform_coord_seq(tx, poly.exterior.coords)?
+                let ext = try { geo_geometry.LinearRing.from_coords(move ext_seq)? } catch { e => fail .Runtime("exterior ring error: $e") }
+                let holes = Vec.with_capacity<geo_geometry.LinearRing>(poly.holes.len())
+                for i in 0..poly.holes.len() {
+                    let hseq = transform_coord_seq(tx, poly.holes[i].coords)?
+                    let hr = try { geo_geometry.LinearRing.from_coords(move hseq)? } catch { e => fail .Runtime("hole ring error: $e") }
+                    holes.push(move hr)
+                }
+                .Polygon(geo_geometry.Polygon.new(move ext, move holes))
+            }
+        }
+        .MultiPolygon(mp) => {
+            let polys = Vec.with_capacity<geo_geometry.Polygon>(mp.polygons.len())
+            for i in 0..mp.polygons.len() {
+                let sub = transform_geometry(tx, .Polygon(mp.polygons[i].clone()))?
+                if sub is .Polygon(p) { polys.push(move p) }
+            }
+            .MultiPolygon(geo_geometry.MultiPolygon { polygons: polys, dim: mp.dim })
+        }
+        .GeometryCollection(gc) => {
+            let parts = Vec.with_capacity<geo_geometry.Geometry>(gc.parts.len())
+            for i in 0..gc.parts.len() {
+                parts.push(transform_geometry(tx, gc.parts[i])?)
+            }
+            .GeometryCollection(geo_geometry.GeometryCollection { parts, dim: gc.dim })
+        }
+    }
+}
+
+// ============================================================================
+// Subcommands
+// ============================================================================
+
+priv fn cmd_info(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let pos = collect_positionals(args, [])
+    if pos.is_empty() {
+        fail .Usage("usage: bloodgeo info <path> [--json]")
+    }
+    let path = pos[0]
+    let lim = geo_core.ParseLimits.default()
+    match geo_io.detect_driver_path(path) {
+        .Some(.GeoTiff) | .Some(.AsciiGrid) => {
+            let (drv_name, r) = open_raster_any(path, lim)?
+            let bb = try { r.bounds()? } catch { e => fail .Runtime("bounds error: $e") }
+            let info = RasterInfoJson {
+                driver: drv_name
+                path: path.clone()
+                width: r.width
+                height: r.height
+                bands: r.bands.len()
+                dtype: dtype_label(r.bands[0].dtype())
+                crs: r.crs.name.clone()
+                epsg: r.crs.epsg_code()
+                min_x: bb.min_x
+                min_y: bb.min_y
+                max_x: bb.max_x
+                max_y: bb.max_y
+                pixel_size_x: r.transform.a
+                pixel_size_y: r.transform.e
+                nodata: nodata_label(r.bands[0].nodata)
+            }
+            if json_mode {
+                println_out(std.json.encode(info))?
+            } else {
+                println_out("Driver: ${info.driver}")?
+                println_out("File:   ${info.path}")?
+                println_out("Size:   ${info.width} x ${info.height}, ${info.bands} band(s) (${info.dtype})")?
+                println_out("CRS:    ${info.crs}")?
+                println_out("Bounds: [${info.min_x}, ${info.min_y}, ${info.max_x}, ${info.max_y}]")?
+                println_out("Pixel:  (${info.pixel_size_x}, ${info.pixel_size_y})")?
+                println_out("NoData: ${info.nodata}")?
+            }
+        }
+        .Some(.GeoJson) => {
+            let fc = try { geo_io.read_geojson(path, lim)? } catch { e => fail .Runtime("failed reading GeoJSON '$path': $e") }
+            let types = Vec.new<str>()
+            let keys = Vec.new<str>()
+            for i in 0..fc.features.len() {
+                let f = fc.features[i]
+                if f.geometry is .Some(g) {
+                    let tn = geom_type_name(g)
+                    if !types.contains(tn) { types.push(tn) }
+                }
+                let pk = f.prop_keys()
+                for k in 0..pk.len() {
+                    if !keys.contains(pk[k]) { keys.push(pk[k].clone()) }
+                }
+            }
+            let (has_bb, b0, b1, b2, b3): (bool, f64, f64, f64, f64) = match fc.bbox {
+                .Some(b) => (true, b.min_x, b.min_y, b.max_x, b.max_y)
+                .None => (false, 0.0, 0.0, 0.0, 0.0)
+            }
+            let info = VectorInfoJson {
+                driver: "GeoJSON"
+                path: path.clone()
+                feature_count: fc.len()
+                crs: fc.crs.name.clone()
+                has_bbox: has_bb
+                min_x: b0
+                min_y: b1
+                max_x: b2
+                max_y: b3
+                geometry_types: types
+                property_keys: keys
+            }
+            if json_mode {
+                println_out(std.json.encode(info))?
+            } else {
+                println_out("Driver:   GeoJSON")?
+                println_out("File:     ${info.path}")?
+                println_out("Features: ${info.feature_count}")?
+                println_out("CRS:      ${info.crs}")?
+                if info.has_bbox {
+                    println_out("Bounds:   [${info.min_x}, ${info.min_y}, ${info.max_x}, ${info.max_y}]")?
+                }
+                println_out("Types:    ${std.text.join(info.geometry_types, ", ")}")?
+                println_out("Fields:   ${std.text.join(info.property_keys, ", ")}")?
+            }
+        }
+        _ => fail .Usage("unsupported file format for info: '$path'")
+    }
+}
+
+priv fn cmd_inspect(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let pos = collect_positionals(args, [])
+    if pos.is_empty() {
+        fail .Usage("usage: bloodgeo inspect <path> [--json]")
+    }
+    let path = pos[0]
+    let lim = geo_core.ParseLimits.default()
+    if geo_io.detect_driver_path(path) is .Some(.GeoTiff) {
+        let raw = try { std.sys.Fs.read_regular_bounded(path, lim.max_in_memory_bytes)? } catch {
+            std.sys.IoError { kind, .. } => fail .Runtime("failed reading '$path': $kind")
+        }
+        let meta = try { geo_io.parse_geotiff_meta(raw.view_of(), lim)? } catch {
+            e => fail .Runtime("failed inspecting GeoTIFF '$path': $e")
+        }
+        let rep = GeoTiffInspectJson {
+            driver: "GTiff"
+            path: path.clone()
+            endian: if meta.little_endian { "II (little-endian)" } else { "MM (big-endian)" }
+            width: meta.width
+            height: meta.height
+            bands: meta.bands
+            dtype: dtype_label(meta.dtype)
+            compression: compression_label(meta.compression)
+            tiled: meta.tiled
+            chunk_width: meta.chunk_width
+            chunk_height: meta.chunk_height
+            chunk_count: meta.chunk_offsets.len()
+            predictor: meta.predictor
+            crs: meta.crs.name.clone()
+            epsg: meta.crs.epsg_code()
+            nodata: nodata_label(meta.nodata)
+        }
+        if json_mode {
+            println_out(std.json.encode(rep))?
+        } else {
+            println_out("GeoTIFF IFD Inspection: ${rep.path}")?
+            println_out("  ByteOrder:   ${rep.endian}")?
+            println_out("  Dimensions:  ${rep.width} x ${rep.height} x ${rep.bands} (${rep.dtype})")?
+            println_out("  Layout:      ${if rep.tiled { "Tiled" } else { "Stripped" }} (${rep.chunk_width} x ${rep.chunk_height}, ${rep.chunk_count} chunks)")?
+            println_out("  Compression: ${rep.compression} (predictor=${rep.predictor})")?
+            println_out("  CRS:         ${rep.crs}")?
+            println_out("  NoData:      ${rep.nodata}")?
+        }
+    } else {
+        cmd_info(args)?
+    }
+}
+
+priv fn cmd_stats(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let pos = collect_positionals(args, [])
+    if pos.is_empty() {
+        fail .Usage("usage: bloodgeo stats <raster> [--json]")
+    }
+    let path = pos[0]
+    let lim = geo_core.ParseLimits.default()
+    let (_, r) = open_raster_any(path, lim)?
+    let cfg = geo_core.ExecConfig.default()
+    let band_reps = Vec.with_capacity<BandStatsJson>(r.bands.len())
+    for i in 0..r.bands.len() {
+        let b = r.bands[i]
+        let st_opt = try { geo_raster.band_stats_par(b, cfg)? } catch { e => fail .Runtime("stats failed: $e") }
+        let p25_opt = try { geo_raster.band_percentile(b, 25.0)? } catch { e => fail .Runtime("p25 failed: $e") }
+        let p50_opt = try { geo_raster.band_percentile(b, 50.0)? } catch { e => fail .Runtime("p50 failed: $e") }
+        let p75_opt = try { geo_raster.band_percentile(b, 75.0)? } catch { e => fail .Runtime("p75 failed: $e") }
+        let rep = match st_opt {
+            .Some(st) => BandStatsJson {
+                band: b.index
+                count: st.count
+                nodata_count: st.nodata_count
+                min: st.min
+                max: st.max
+                mean: st.mean
+                std_pop: st.std_pop
+                std_sample: st.std_sample
+                p25: p25_opt ?? 0.0
+                p50: p50_opt ?? 0.0
+                p75: p75_opt ?? 0.0
+            }
+            .None => BandStatsJson {
+                band: b.index
+                count: 0
+                nodata_count: b.pixel_count()
+                min: 0.0
+                max: 0.0
+                mean: 0.0
+                std_pop: 0.0
+                std_sample: 0.0
+                p25: 0.0
+                p50: 0.0
+                p75: 0.0
+            }
+        }
+        band_reps.push(move rep)
+    }
+    let out = RasterStatsJson {
+        path: path.clone()
+        width: r.width
+        height: r.height
+        bands: band_reps
+    }
+    if json_mode {
+        println_out(std.json.encode(out))?
+    } else {
+        println_out("Raster Statistics: ${out.path} (${out.width} x ${out.height})")?
+        for i in 0..out.bands.len() {
+            let b = out.bands[i]
+            println_out("  Band ${b.band}: valid=${b.count}, nodata=${b.nodata_count}, min=${b.min}, max=${b.max}, mean=${b.mean}, std=${b.std_pop}, median=${b.p50}")?
+        }
+    }
+}
+
+priv fn cmd_calc(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let .Some(path_a) = flag_value(args, "--a") else { fail .Usage("usage: bloodgeo calc --a <r1> --b <r2> --op <add|sub|mul|div|min|max> -o <out.tif> [--json]") }
+    let .Some(path_b) = flag_value(args, "--b") else { fail .Usage("missing --b <r2>") }
+    let .Some(op_str) = flag_value(args, "--op") else { fail .Usage("missing --op <add|sub|mul|div|min|max>") }
+    let .Some(out_path) = flag_value_two(args, "-o", "--output") else { fail .Usage("missing -o <out.tif>") }
+
+    let op: geo_raster.BinaryOp = match std.text.ascii_lower_str(op_str) {
+        "add" => .Add
+        "sub" => .Sub
+        "mul" => .Mul
+        "div" => .Div
+        "min" => .Min
+        "max" => .Max
+        _ => fail .Usage("unknown --op '$op_str' (expected add|sub|mul|div|min|max)")
+    }
+    let lim = geo_core.ParseLimits.default()
+    let (_, ra) = open_raster_any(path_a, lim)?
+    let (_, rb) = open_raster_any(path_b, lim)?
+    if !geo_raster.Raster.grid_matches(ra, rb) {
+        fail .Runtime("input rasters do not have matching CRS, dimensions, and affine transform")
+    }
+    let out_nd = geo_core.NoData.Float(-9999.0)
+    let out_band = try { geo_raster.binary_op_bands_f32(ra.bands[0], rb.bands[0], op, out_nd)? } catch {
+        e => fail .Runtime("calc failed: $e")
+    }
+    let st_opt = try { geo_raster.band_stats(out_band)? } catch { e => fail .Runtime("stats error: $e") }
+    let (valid_px, nd_px): (u64, u64) = match st_opt {
+        .Some(st) => (st.count, st.nodata_count)
+        .None => (0, out_band.pixel_count())
+    }
+    let out_raster = try { geo_raster.Raster.single_band(ra.transform, ra.crs.clone(), move out_band)? } catch {
+        e => fail .Runtime("output raster error: $e")
+    }
+    write_raster_any(out_path, out_raster, geo_io.GeoTiffWriteOptions.default())?
+    let rep = WriteSummaryJson {
+        command: "calc"
+        output: out_path.clone()
+        width: out_raster.width
+        height: out_raster.height
+        bands: 1
+        valid_pixels: valid_px
+        nodata_pixels: nd_px
+    }
+    if json_mode {
+        println_out(std.json.encode(rep))?
+    } else {
+        println_out("Wrote ${rep.output} (${rep.width} x ${rep.height}, valid=${rep.valid_pixels}, nodata=${rep.nodata_pixels})")?
+    }
+}
+
+priv fn cmd_clip(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let .Some(bbox_str) = flag_value(args, "--bbox") else {
+        fail .Usage("usage: bloodgeo clip <in.tif> <out.tif> --bbox <minx,miny,maxx,maxy> [--json]")
+    }
+    let pos = collect_positionals(args, ["--bbox"])
+    if pos.len() < 2 {
+        fail .Usage("usage: bloodgeo clip <in.tif> <out.tif> --bbox <minx,miny,maxx,maxy> [--json]")
+    }
+    let bbox = parse_bbox_arg(bbox_str)?
+    let lim = geo_core.ParseLimits.default()
+    let (_, r) = open_raster_any(pos[0], lim)?
+    let clipped = try { geo_raster.clip_to_bbox(r, bbox)? } catch { e => fail .Runtime("clip failed: $e") }
+    write_raster_any(pos[1], clipped, geo_io.GeoTiffWriteOptions.default())?
+    let st_opt = try { geo_raster.band_stats(clipped.bands[0])? } catch { e => fail .Runtime("stats error: $e") }
+    let (valid_px, nd_px): (u64, u64) = match st_opt {
+        .Some(st) => (st.count, st.nodata_count)
+        .None => (0, clipped.width * clipped.height)
+    }
+    let rep = WriteSummaryJson {
+        command: "clip"
+        output: pos[1].clone()
+        width: clipped.width
+        height: clipped.height
+        bands: clipped.bands.len()
+        valid_pixels: valid_px
+        nodata_pixels: nd_px
+    }
+    if json_mode {
+        println_out(std.json.encode(rep))?
+    } else {
+        println_out("Clipped ${pos[0]} -> ${rep.output} (${rep.width} x ${rep.height}, ${rep.bands} band(s))")?
+    }
+}
+
+priv fn cmd_translate(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let tiled = has_flag(args, "--tiled")
+    let comp = if flag_value(args, "--compression") is .Some(cs) {
+        parse_compression(cs)?
+    } else {
+        geo_io.TiffCompression.Deflate
+    }
+    let pos = collect_positionals(args, ["--compression"])
+    if pos.len() < 2 {
+        fail .Usage("usage: bloodgeo translate <in> <out> [--compression none|packbits|lzw|deflate|zstd] [--tiled] [--json]")
+    }
+    let in_path = pos[0]
+    let out_path = pos[1]
+    let lim = geo_core.ParseLimits.default()
+
+    match geo_io.detect_driver_path(in_path) {
+        .Some(.GeoTiff) | .Some(.AsciiGrid) => {
+            let (_, r) = open_raster_any(in_path, lim)?
+            let opts = geo_io.GeoTiffWriteOptions {
+                compression: comp
+                tiled
+                ..geo_io.GeoTiffWriteOptions.default()
+            }
+            write_raster_any(out_path, r, opts)?
+            let rep = WriteSummaryJson {
+                command: "translate"
+                output: out_path.clone()
+                width: r.width
+                height: r.height
+                bands: r.bands.len()
+                valid_pixels: r.width * r.height
+                nodata_pixels: 0
+            }
+            if json_mode {
+                println_out(std.json.encode(rep))?
+            } else {
+                println_out("Translated raster $in_path -> $out_path (${r.width} x ${r.height}, compression=${compression_label(comp)}, tiled=$tiled)")?
+            }
+        }
+        .Some(.GeoJson) => {
+            let fc = try { geo_io.read_geojson(in_path, lim)? } catch { e => fail .Runtime("failed reading '$in_path': $e") }
+            match geo_io.detect_driver_path(out_path) {
+                .Some(.GeoJson) => {
+                    try { geo_io.write_geojson(out_path, fc)? } catch { e => fail .Runtime("failed writing '$out_path': $e") }
+                }
+                .Some(.Wkt) => {
+                    let out_b = std.bytes.Bytes.with_capacity(256)
+                    for i in 0..fc.features.len() {
+                        if fc.features[i].geometry is .Some(g) {
+                            out_b.push_str(geo_io.to_wkt(g))
+                            out_b.push_byte('\n')
+                        }
+                    }
+                    let txt = try { out_b.to_str()? } catch { _ => fail .Runtime("utf8 encode error") }
+                    try { std.sys.Fs.write_atomic(out_path, txt)? } catch {
+                        std.sys.IoError { kind, .. } => fail .Runtime("write failed: $kind")
+                    }
+                }
+                .Some(.Wkb) => {
+                    if fc.features.is_empty() {
+                        fail .Runtime("cannot write empty FeatureCollection to single WKB file")
+                    }
+                    let .Some(g) = fc.features[0].geometry else { fail .Runtime("first feature has null geometry") }
+                    let bytes = geo_io.to_wkb(g, true)
+                    try { std.sys.Fs.write_atomic(out_path, bytes)? } catch {
+                        std.sys.IoError { kind, .. } => fail .Runtime("write failed: $kind")
+                    }
+                }
+                _ => fail .Usage("unsupported vector target format for '$out_path' (supported: .geojson, .wkt, .wkb)")
+            }
+            if json_mode {
+                let rep = WriteSummaryJson {
+                    command: "translate"
+                    output: out_path.clone()
+                    width: fc.len()
+                    height: 1
+                    bands: 0
+                    valid_pixels: fc.len()
+                    nodata_pixels: 0
+                }
+                println_out(std.json.encode(rep))?
+            } else {
+                println_out("Translated vector $in_path -> $out_path (${fc.len()} features)")?
+            }
+        }
+        _ => fail .Usage("unsupported input format for translate: '$in_path'")
+    }
+}
+
+priv fn cmd_transform(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let .Some(from_s) = flag_value(args, "--from") else {
+        fail .Usage("usage: bloodgeo transform --from <epsg> --to <epsg> (--point <x,y> | --in <geojson> -o <out.geojson>) [--json]")
+    }
+    let .Some(to_s) = flag_value(args, "--to") else { fail .Usage("missing --to <epsg>") }
+    let src_epsg = parse_u32_arg(from_s, "--from")?
+    let dst_epsg = parse_u32_arg(to_s, "--to")?
+    let tx = try { geo_crs.Transformer.from_epsg(src_epsg, dst_epsg)? } catch {
+        e => fail .Runtime("unsupported CRS transformation EPSG:$src_epsg -> EPSG:$dst_epsg ($e)")
+    }
+
+    if flag_value(args, "--point") is .Some(pt_s) {
+        let (x, y) = parse_pair_f64(pt_s, "--point")?
+        let out = try { tx.transform_point(geo_core.Coord2D { x, y })? } catch {
+            e => fail .Runtime("coordinate transform failed: $e")
+        }
+        let rep = TransformPointJson {
+            from_epsg: src_epsg
+            to_epsg: dst_epsg
+            in_x: x
+            in_y: y
+            out_x: out.x
+            out_y: out.y
+        }
+        if json_mode {
+            println_out(std.json.encode(rep))?
+        } else {
+            println_out("EPSG:$src_epsg ($x, $y) -> EPSG:$dst_epsg (${out.x}, ${out.y})")?
+        }
+    } else if flag_value(args, "--in") is .Some(in_path) {
+        let .Some(out_path) = flag_value_two(args, "-o", "--output") else {
+            fail .Usage("missing -o <out.geojson> for --in vector transform")
+        }
+        let lim = geo_core.ParseLimits.default()
+        let fc = try { geo_io.read_geojson(in_path, lim)? } catch { e => fail .Runtime("failed reading '$in_path': $e") }
+        let dst_crs = try { geo_crs.crs_from_epsg(dst_epsg)? } catch { e => fail .Runtime("CRS error: $e") }
+        let out_fc = geo_vector.FeatureCollection.new(move dst_crs)
+        for i in 0..fc.features.len() {
+            let f = fc.features[i]
+            let ng: Option<geo_geometry.Geometry> = if f.geometry is .Some(g) {
+                .Some(transform_geometry(tx, g)?)
+            } else {
+                .None
+            }
+            let nf = geo_vector.Feature.new(move ng)
+            if f.id is .Some(fid) {
+                nf.set_id(fid.clone())
+            }
+            let keys = f.prop_keys()
+            for k in 0..keys.len() {
+                if f.get_prop_cloned(keys[k]) is .Some(pv) {
+                    nf.set_prop(keys[k].clone(), move pv)
+                }
+            }
+            out_fc.push(move nf)
+        }
+        try { geo_io.write_geojson(out_path, out_fc)? } catch { e => fail .Runtime("failed writing '$out_path': $e") }
+        if json_mode {
+            let rep = WriteSummaryJson {
+                command: "transform"
+                output: out_path.clone()
+                width: out_fc.len()
+                height: 1
+                bands: 0
+                valid_pixels: out_fc.len()
+                nodata_pixels: 0
+            }
+            println_out(std.json.encode(rep))?
+        } else {
+            println_out("Transformed ${out_fc.len()} features EPSG:$src_epsg -> EPSG:$dst_epsg into $out_path")?
+        }
+    } else {
+        fail .Usage("specify either --point <x,y> or --in <geojson> -o <out.geojson>")
+    }
+}
+
+priv fn cmd_ndvi(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let index_name = std.text.ascii_lower_str(flag_value(args, "--index") ?? "ndvi")
+    let .Some(b1_path) = flag_value_two(args, "--nir", "--a") else {
+        fail .Usage("usage: bloodgeo ndvi --nir <band1.tif> --red <band2.tif> -o <out.tif> [--index ndvi|ndwi|mndwi|ndbi|nbr] [--json]")
+    }
+    let .Some(b2_path) = flag_value_two(args, "--red", "--b") else {
+        fail .Usage("missing --red <band2.tif> (or --b <band2.tif>)")
+    }
+    let .Some(out_path) = flag_value_two(args, "-o", "--output") else {
+        fail .Usage("missing -o <out.tif>")
+    }
+    let lim = geo_core.ParseLimits.default()
+    let (_, r1) = open_raster_any(b1_path, lim)?
+    let (_, r2) = open_raster_any(b2_path, lim)?
+    if !geo_raster.Raster.grid_matches(r1, r2) {
+        fail .Runtime("spectral bands do not have matching CRS, dimensions, and affine transform")
+    }
+    let out_band = try {
+        match index_name {
+            "ndvi" => geo_remote.ndvi(r1.bands[0], r2.bands[0])?
+            "ndwi" => geo_remote.ndwi(r1.bands[0], r2.bands[0])?
+            "mndwi" => geo_remote.mndwi(r1.bands[0], r2.bands[0])?
+            "ndbi" => geo_remote.ndbi(r1.bands[0], r2.bands[0])?
+            "nbr" => geo_remote.nbr(r1.bands[0], r2.bands[0])?
+            _ => fail geo_core.GeoError.InvalidArgument
+        }
+    } catch {
+        e => fail .Runtime("spectral index '$index_name' failed: $e")
+    }
+    let st_opt = try { geo_raster.band_stats(out_band)? } catch { e => fail .Runtime("stats error: $e") }
+    let (valid_px, nd_px): (u64, u64) = match st_opt {
+        .Some(st) => (st.count, st.nodata_count)
+        .None => (0, out_band.pixel_count())
+    }
+    let out_r = try { geo_raster.Raster.single_band(r1.transform, r1.crs.clone(), move out_band)? } catch {
+        e => fail .Runtime("raster construct failed: $e")
+    }
+    write_raster_any(out_path, out_r, geo_io.GeoTiffWriteOptions.default())?
+    let rep = WriteSummaryJson {
+        command: index_name
+        output: out_path.clone()
+        width: out_r.width
+        height: out_r.height
+        bands: 1
+        valid_pixels: valid_px
+        nodata_pixels: nd_px
+    }
+    if json_mode {
+        println_out(std.json.encode(rep))?
+    } else {
+        println_out("Computed ${rep.command} -> ${rep.output} (${rep.width} x ${rep.height}, valid=${rep.valid_pixels}, nodata=${rep.nodata_pixels})")?
+    }
+}
+
+priv fn cmd_change_detect(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let .Some(out_path) = flag_value_two(args, "-o", "--output") else {
+        fail .Usage("usage: bloodgeo change-detect <before.tif> <after.tif> -o <delta.tif> [--classes <cls.tif>] [--threshold 0.2] [--json]")
+    }
+    let classes_path = flag_value(args, "--classes")
+    let thresh = if flag_value(args, "--threshold") is .Some(ts) {
+        parse_f64_arg(ts, "--threshold")?
+    } else {
+        0.2
+    }
+    let pos = collect_positionals(args, ["-o", "--output", "--classes", "--threshold"])
+    if pos.len() < 2 {
+        fail .Usage("usage: bloodgeo change-detect <before.tif> <after.tif> -o <delta.tif> [--classes <cls.tif>] [--threshold 0.2] [--json]")
+    }
+    let lim = geo_core.ParseLimits.default()
+    let (_, before_r) = open_raster_any(pos[0], lim)?
+    let (_, after_r) = open_raster_any(pos[1], lim)?
+    let opts = try { geo_remote.ChangeDetectOptions.symmetric(thresh)? } catch {
+        e => fail .Usage("invalid --threshold: $e")
+    }
+    let res = try { geo_remote.detect_index_change(before_r, after_r, opts)? } catch {
+        e => fail .Runtime("change detection failed: $e")
+    }
+    write_raster_any(out_path, res.delta, geo_io.GeoTiffWriteOptions.default())?
+    if classes_path is .Some(cp) {
+        write_raster_any(cp, res.classes, geo_io.GeoTiffWriteOptions.default())?
+    }
+    let rep = ChangeSummaryJson {
+        command: "change-detect"
+        delta_output: out_path.clone()
+        classes_output: classes_path
+        threshold: thresh
+        total_pixels: res.summary.total_pixels
+        valid_pixels: res.summary.valid_pixels
+        nodata_pixels: res.summary.nodata_pixels
+        decrease_pixels: res.summary.decrease_pixels
+        stable_pixels: res.summary.stable_pixels
+        increase_pixels: res.summary.increase_pixels
+        mean_delta: res.summary.mean_delta
+        min_delta: res.summary.min_delta
+        max_delta: res.summary.max_delta
+    }
+    if json_mode {
+        println_out(std.json.encode(rep))?
+    } else {
+        println_out("Change Detection -> ${rep.delta_output} (threshold=±${rep.threshold})")?
+        println_out("  Valid: ${rep.valid_pixels} / ${rep.total_pixels} (NoData: ${rep.nodata_pixels})")?
+        println_out("  Decrease: ${rep.decrease_pixels}, Stable: ${rep.stable_pixels}, Increase: ${rep.increase_pixels}")?
+        println_out("  Delta mean=${rep.mean_delta}, min=${rep.min_delta}, max=${rep.max_delta}")?
+    }
+}
+
+priv fn cmd_drivers(args: [str]) -> () needs { std.sys.Stdio } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let ds = geo_io.list_drivers()
+    if json_mode {
+        let out = Vec.with_capacity<DriverJson>(ds.len())
+        for i in 0..ds.len() {
+            let d = ds[i]
+            out.push(DriverJson {
+                short_name: d.short_name.clone()
+                long_name: d.long_name.clone()
+                can_read: d.capabilities.can_read
+                can_write: d.capabilities.can_write
+                supports_crs: d.capabilities.supports_crs
+                supports_compression: d.capabilities.supports_compression
+                is_native: d.capabilities.is_native
+            })
+        }
+        println_out(std.json.encode(out))?
+    } else {
+        println_out("Registered BloodGeo Drivers (${ds.len()}):")?
+        for i in 0..ds.len() {
+            let d = ds[i]
+            let rw = if d.capabilities.can_read && d.capabilities.can_write { "rw" } else if d.capabilities.can_read { "ro" } else { "wo" }
+            println_out("  ${d.short_name} [$rw] - ${d.long_name}")?
+        }
+    }
+}
+
+priv fn cmd_benchmark(args: [str]) -> () needs { std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    let json_mode = has_flag(args, "--json")
+    let cases = Vec.with_capacity<BenchCaseJson>(4)
+
+    // 1. NDVI 262,144 pixels (512x512)
+    let n_px: u64 = 262144
+    let nir = Vec.with_capacity<f32>(n_px)
+    let red = Vec.with_capacity<f32>(n_px)
+    for i in 0..n_px {
+        nir.push(0.2f32 + ((i % 100).to_f32() * 0.007f32))
+        red.push(0.05f32 + ((i % 50).to_f32() * 0.004f32))
+    }
+    let out_ndvi = Vec.filled<f32>(n_px, 0.0f32)
+    let t1 = std.time.Timer.start()
+    try {
+        geo_numeric.normalized_diff_f32_into(nir, red, .None, .None, -9999.0f32, 1e-12f32, mut out_ndvi.view_of_mut())?
+    } catch { e => fail .Runtime("bench ndvi error: $e") }
+    let ns1 = std.num.max(1u64, t1.elapsed_ns())
+    let ms1 = ns1.to_f64() / 1e6
+    cases.push(BenchCaseJson { name: "ndvi_f32_512x512", items: n_px, elapsed_ms: ms1, items_per_sec: n_px.to_f64() / (ns1.to_f64() / 1e9) })
+
+    // 2. CRS WGS84 -> UTM Zone 48S (50,000 points)
+    let n_pts: u64 = 50000
+    let pts = Vec.with_capacity<geo_core.Coord2D>(n_pts)
+    for i in 0..n_pts {
+        pts.push(geo_core.Coord2D { x: 105.0 + (i % 300).to_f64() * 0.01, y: -7.0 + (i / 300).to_f64() * 0.005 })
+    }
+    let out_pts = Vec.filled<geo_core.Coord2D>(n_pts, geo_core.Coord2D { x: 0.0, y: 0.0 })
+    let tx = try { geo_crs.Transformer.from_epsg(4326, 32748)? } catch { e => fail .Runtime("tx err: $e") }
+    let t2 = std.time.Timer.start()
+    try { tx.transform_slice(pts.view_of(), mut out_pts.view_of_mut())? } catch { e => fail .Runtime("bench tx err: $e") }
+    let ns2 = std.num.max(1u64, t2.elapsed_ns())
+    let ms2 = ns2.to_f64() / 1e6
+    cases.push(BenchCaseJson { name: "crs_wgs84_to_utm48s_50k", items: n_pts, elapsed_ms: ms2, items_per_sec: n_pts.to_f64() / (ns2.to_f64() / 1e9) })
+
+    // 3. STR-Tree bulk build (20,000 boxes) + 1,000 bbox queries
+    let n_box: u64 = 20000
+    let entries = Vec.with_capacity<geo_index.IndexEntry>(n_box)
+    for i in 0..n_box {
+        let x = ((i * 73) % 1000).to_f64()
+        let y = ((i * 137) % 1000).to_f64()
+        entries.push(geo_index.IndexEntry {
+            bounds: geo_core.BBox { min_x: x, min_y: y, max_x: x + 2.0, max_y: y + 2.0 }
+            id: i
+        })
+    }
+    let t3 = std.time.Timer.start()
+    let tree = geo_index.StrTree.build(entries.view_of(), 16)
+    let ns3 = std.num.max(1u64, t3.elapsed_ns())
+    let ms3 = ns3.to_f64() / 1e6
+    cases.push(BenchCaseJson { name: "strtree_build_20k", items: n_box, elapsed_ms: ms3, items_per_sec: n_box.to_f64() / (ns3.to_f64() / 1e9) })
+
+    let n_q: u64 = 1000
+    let hits = Vec.with_capacity<u64>(64)
+    let t4 = std.time.Timer.start()
+    for q in 0..n_q {
+        hits.clear()
+        let qx = (q % 950).to_f64()
+        let qy = ((q * 19) % 950).to_f64()
+        tree.search_bbox(geo_core.BBox { min_x: qx, min_y: qy, max_x: qx + 15.0, max_y: qy + 15.0 }, mut hits)
+    }
+    let ns4 = std.num.max(1u64, t4.elapsed_ns())
+    let ms4 = ns4.to_f64() / 1e6
+    cases.push(BenchCaseJson { name: "strtree_query_1k_in_20k", items: n_q, elapsed_ms: ms4, items_per_sec: n_q.to_f64() / (ns4.to_f64() / 1e9) })
+
+    let rep = BenchReportJson { version: VERSION, benchmarks: cases }
+    if json_mode {
+        println_out(std.json.encode(rep))?
+    } else {
+        println_out("BloodGeo v${rep.version} Internal Micro-Benchmarks:")?
+        for i in 0..rep.benchmarks.len() {
+            let b = rep.benchmarks[i]
+            println_out("  ${b.name}: ${b.elapsed_ms} ms (${b.items} items, ${b.items_per_sec} items/s)")?
+        }
+    }
+}
+
+priv fn print_help() -> () needs { std.sys.Stdio } fails { CliError } {
+    let msg = """
+bloodgeo $VERSION — Native High-Performance Geospatial Computing CLI (Blood Lang)
+
+USAGE:
+  bloodgeo <command> [options]
+
+COMMANDS:
+  info          <path> [--json]
+  inspect       <path> [--json]
+  stats         <raster> [--json]
+  calc          --a <r1> --b <r2> --op <add|sub|mul|div|min|max> -o <out.tif> [--json]
+  clip          <in.tif> <out.tif> --bbox <minx,miny,maxx,maxy> [--json]
+  translate     <in> <out> [--compression none|packbits|lzw|deflate|zstd] [--tiled] [--json]
+  transform     --from <epsg> --to <epsg> (--point <x,y> | --in <geojson> -o <out.geojson>) [--json]
+  ndvi          --nir <nir.tif> --red <red.tif> -o <out.tif> [--index ndvi|ndwi|mndwi|ndbi|nbr] [--json]
+  change-detect <before.tif> <after.tif> -o <delta.tif> [--classes <cls.tif>] [--threshold 0.2] [--json]
+  drivers       [--json]
+  benchmark     [--json]
+
+FLAGS:
+  -h, --help     Show this help message
+  -V, --version  Show version
+"""
+    println_out(msg)?
+}
+
+/// Core dispatch entry point (directly testable without spawning a subprocess).
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+            print_help()?
+            return 0
+        }
+        if args[0] == "-V" || args[0] == "--version" {
+            println_out("bloodgeo $VERSION")?
+            return 0
+        }
+        let cmd = args[0]
+        let rest = args[1..args.len()]
+        match cmd {
+            "info" => cmd_info(rest)?
+            "inspect" => cmd_inspect(rest)?
+            "stats" => cmd_stats(rest)?
+            "calc" => cmd_calc(rest)?
+            "clip" => cmd_clip(rest)?
+            "translate" => cmd_translate(rest)?
+            "transform" => cmd_transform(rest)?
+            "ndvi" => cmd_ndvi(rest)?
+            "change-detect" => cmd_change_detect(rest)?
+            "drivers" => cmd_drivers(rest)?
+            "benchmark" => cmd_benchmark(rest)?
+            _ => fail CliError.Usage("unknown command '$cmd' (run 'bloodgeo --help')")
+        }
+        0
+    } catch {
+        CliError.Usage(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            2
+        }
+        CliError.Runtime(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

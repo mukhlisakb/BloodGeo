@@ -1,0 +1,132 @@
+namespace geo_remote
+
+/// Change classification codes emitted in the `UInt8` change-map band.
+/// Note: classifies spectral index deltas only — does NOT infer semantic land-use labels.
+pub const CHANGE_NODATA: u8 = 0
+pub const CHANGE_DECREASE: u8 = 1
+pub const CHANGE_STABLE: u8 = 2
+pub const CHANGE_INCREASE: u8 = 3
+
+/// Threshold options for spectral index differencing (`delta = after - before`).
+@derive(Copy, Eq, Show)
+pub struct ChangeDetectOptions {
+    /// Positive delta >= `increase_threshold` classifies as `CHANGE_INCREASE`.
+    pub increase_threshold: f64
+    /// Negative delta <= `decrease_threshold` (must be <= 0) classifies as `CHANGE_DECREASE`.
+    pub decrease_threshold: f64
+    pub out_nodata: geo_core.NoData
+}
+
+pub fn ChangeDetectOptions.symmetric(threshold: f64) -> ChangeDetectOptions fails { geo_core.GeoError } {
+    if !threshold.is_finite() || threshold <= 0.0 {
+        fail .InvalidArgument
+    }
+    ChangeDetectOptions {
+        increase_threshold: threshold
+        decrease_threshold: -threshold
+        out_nodata: DEFAULT_INDEX_NODATA
+    }
+}
+
+/// Summary statistics for a multitemporal spectral change detection run.
+@derive(Eq, Show)
+pub struct ChangeSummary {
+    pub total_pixels: u64
+    pub valid_pixels: u64
+    pub nodata_pixels: u64
+    pub decrease_pixels: u64
+    pub stable_pixels: u64
+    pub increase_pixels: u64
+    pub mean_delta: f64
+    pub min_delta: f64
+    pub max_delta: f64
+}
+
+/// Output of spectral index change detection: continuous delta raster, UInt8 class raster, and summary.
+pub struct ChangeResult {
+    pub delta: geo_raster.Raster
+    pub classes: geo_raster.Raster
+    pub summary: ChangeSummary
+}
+
+/// Computes spectral index differencing (`after - before`) and threshold classification.
+/// Strictly requires matching CRS, pixel resolution, affine transform, and dimensions.
+pub fn detect_index_change(
+    before: geo_raster.Raster,
+    after: geo_raster.Raster,
+    opts: ChangeDetectOptions,
+) -> ChangeResult fails { geo_core.GeoError } {
+    if !geo_core.Crs.is_compatible(before.crs, after.crs) {
+        fail .CrsMismatch
+    }
+    if !geo_raster.Raster.grid_matches(before, after) {
+        fail .GridMismatch
+    }
+    if !opts.increase_threshold.is_finite() || !opts.decrease_threshold.is_finite() || opts.decrease_threshold > opts.increase_threshold {
+        fail .InvalidArgument
+    }
+
+    let b1 = before.bands[0]
+    let b2 = after.bands[0]
+    let n = b1.pixel_count()
+    let fill = index_nodata_f32(opts.out_nodata)
+
+    let delta_vals = Vec.with_capacity<f32>(n)
+    let class_vals = Vec.with_capacity<u8>(n)
+    let valid_mask = geo_core.ValidityMask.all_valid(n)
+    let acc = geo_numeric.StatsAccumulator.new()
+
+    let dec_px: u64 = 0
+    let stab_px: u64 = 0
+    let inc_px: u64 = 0
+
+    for i in 0..n {
+        if !b1.is_valid_at(i)? || !b2.is_valid_at(i)? {
+            valid_mask.set_valid(i, false)?
+            delta_vals.push(fill)
+            class_vals.push(CHANGE_NODATA)
+            acc.push_nodata()
+        } else {
+            let v1 = b1.data.get_f64(i)?
+            let v2 = b2.data.get_f64(i)?
+            let d = v2 - v1
+            delta_vals.push(d.to_f32())
+            acc.push(d)
+            if d >= opts.increase_threshold {
+                class_vals.push(CHANGE_INCREASE)
+                inc_px += 1
+            } else if d <= opts.decrease_threshold {
+                class_vals.push(CHANGE_DECREASE)
+                dec_px += 1
+            } else {
+                class_vals.push(CHANGE_STABLE)
+                stab_px += 1
+            }
+        }
+    }
+
+    let delta_band_base = geo_raster.RasterBand.from_f32(1, before.width, before.height, move delta_vals, opts.out_nodata)?
+    let delta_band = geo_raster.RasterBand { mask: .Some(valid_mask.clone()), ..delta_band_base }
+    let class_band_base = geo_raster.RasterBand.new(1, before.width, before.height, .U8(move class_vals), .UInt(0))?
+    let class_band = geo_raster.RasterBand { mask: .Some(valid_mask), ..class_band_base }
+
+    let delta = geo_raster.Raster.single_band(before.transform, before.crs.clone(), move delta_band)?
+    let classes = geo_raster.Raster.single_band(before.transform, before.crs.clone(), move class_band)?
+
+    let (mean_d, min_d, max_d): (f64, f64, f64) = match acc.finalize() {
+        .Some(st) => (st.mean, st.min, st.max)
+        .None => (0.0, 0.0, 0.0)
+    }
+    let summary = ChangeSummary {
+        total_pixels: n
+        valid_pixels: acc.count
+        nodata_pixels: acc.nodata_count
+        decrease_pixels: dec_px
+        stable_pixels: stab_px
+        increase_pixels: inc_px
+        mean_delta: mean_d
+        min_delta: min_d
+        max_delta: max_d
+    }
+    ChangeResult { delta, classes, summary }
+}

@@ -6,9 +6,14 @@ Workspace {
         "pkg/geo_raster",
         "pkg/geo_geometry",
         "pkg/geo_vector",
+        "pkg/geo_crs",
+        "pkg/geo_index",
+        "pkg/geo_remote",
         "pkg/geo_io",
+        "cli",
         "tests/differential/phase1_runner",
         "tests/differential/phase2_runner",
         "tests/differential/phase3a_runner",
+        "tests/differential/phase456_runner",
     ]
 }

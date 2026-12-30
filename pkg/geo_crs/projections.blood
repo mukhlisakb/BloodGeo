@@ -1,0 +1,275 @@
+namespace geo_crs
+
+pub const WGS84_A: f64 = 6378137.0
+pub const WGS84_F: f64 = 1.0 / 298.257223563
+pub const WEB_MERCATOR_MAX_LAT: f64 = 85.05112877980659
+pub const WEB_MERCATOR_MAX_EXTENT: f64 = 20037508.342789244
+
+const DEG_TO_RAD: f64 = std.f64.PI / 180.0
+const RAD_TO_DEG: f64 = 180.0 / std.f64.PI
+
+/// WGS84 (`EPSG:4326`, lon/lat degrees) -> Web Mercator (`EPSG:3857`, meters).
+pub fn wgs84_to_web_mercator(lon_deg: f64, lat_deg: f64) -> geo_core.Coord2D fails { CrsError } {
+    if !lon_deg.is_finite() || !lat_deg.is_finite() {
+        fail .InvalidCoordinate
+    }
+    if lon_deg < -180.0 || lon_deg > 180.0 || lat_deg < -WEB_MERCATOR_MAX_LAT || lat_deg > WEB_MERCATOR_MAX_LAT {
+        fail .DomainOutOfRange
+    }
+    let x = WGS84_A * (lon_deg * DEG_TO_RAD)
+    let y = if lat_deg == 0.0 {
+        0.0
+    } else {
+        let lat_rad = lat_deg * DEG_TO_RAD
+        WGS84_A * std.f64.ln(std.f64.tan(std.f64.PI * 0.25 + lat_rad * 0.5))
+    }
+    geo_core.Coord2D { x, y }
+}
+
+/// Web Mercator (`EPSG:3857`, meters) -> WGS84 (`EPSG:4326`, lon/lat degrees).
+pub fn web_mercator_to_wgs84(x: f64, y: f64) -> geo_core.Coord2D fails { CrsError } {
+    if !x.is_finite() || !y.is_finite() {
+        fail .InvalidCoordinate
+    }
+    let lon_deg = (x / WGS84_A) * RAD_TO_DEG
+    let lat_deg = if y == 0.0 {
+        0.0
+    } else {
+        (2.0 * std.f64.atan(std.f64.exp(y / WGS84_A)) - std.f64.HALF_PI) * RAD_TO_DEG
+    }
+    geo_core.Coord2D { x: lon_deg, y: lat_deg }
+}
+
+// ============================================================================
+// Krüger / Karney (2011) 4th-order conformal Transverse Mercator (PROJ etmerc)
+// Accurate to < 5 nm within 3,900 km of the central meridian on WGS84.
+// ============================================================================
+
+priv fn asinh_f64(x: f64) -> f64 {
+    std.f64.ln(x + std.f64.hypot(1.0, x))
+}
+
+priv fn atanh_f64(x: f64) -> f64 {
+    0.5 * std.f64.ln((1.0 + x) / (1.0 - x))
+}
+
+/// Forward WGS84 (lon_deg, lat_deg) -> UTM (easting_m, northing_m) for `zone` in `1..=60`.
+pub fn wgs84_to_utm(lon_deg: f64, lat_deg: f64, zone: u32, northern: bool) -> geo_core.Coord2D fails { CrsError } {
+    if zone < 1 || zone > 60 {
+        fail .UnknownEpsg
+    }
+    if !lon_deg.is_finite() || !lat_deg.is_finite() {
+        fail .InvalidCoordinate
+    }
+    if lon_deg < -180.0 || lon_deg > 180.0 || lat_deg < -84.0 || lat_deg > 84.0 {
+        fail .DomainOutOfRange
+    }
+    let k0 = 0.9996
+    let e0 = 500000.0
+    let n0 = if northern { 0.0 } else { 10000000.0 }
+    let lon0_deg = (6 * zone.to_i64() - 183).to_f64()
+
+    let n = WGS84_F / (2.0 - WGS84_F)
+    let n2 = n * n
+    let n3 = n2 * n
+    let n4 = n3 * n
+    let e_ecc = std.f64.sqrt(WGS84_F * (2.0 - WGS84_F))
+
+    // Rectifying radius A
+    let big_a = (WGS84_A / (1.0 + n)) * (1.0 + n2 / 4.0 + n4 / 64.0)
+
+    // Forward Krüger series coefficients alpha_1..alpha_4
+    let a1 = 0.5 * n - (2.0 / 3.0) * n2 + (5.0 / 16.0) * n3 + (41.0 / 180.0) * n4
+    let a2 = (13.0 / 48.0) * n2 - (3.0 / 5.0) * n3 + (557.0 / 1440.0) * n4
+    let a3 = (61.0 / 240.0) * n3 - (103.0 / 140.0) * n4
+    let a4 = (49561.0 / 161280.0) * n4
+
+    let phi = lat_deg * DEG_TO_RAD
+    let dlam = (lon_deg - lon0_deg) * DEG_TO_RAD
+
+    let t = std.f64.sinh(atanh_f64(std.f64.sin(phi)) - e_ecc * atanh_f64(e_ecc * std.f64.sin(phi)))
+    let xi_p = std.f64.atan2(t, std.f64.cos(dlam))
+    let eta_p = atanh_f64(std.f64.sin(dlam) / std.f64.hypot(1.0, t))
+
+    let xi = xi_p
+        + a1 * std.f64.sin(2.0 * xi_p) * std.f64.cosh(2.0 * eta_p)
+        + a2 * std.f64.sin(4.0 * xi_p) * std.f64.cosh(4.0 * eta_p)
+        + a3 * std.f64.sin(6.0 * xi_p) * std.f64.cosh(6.0 * eta_p)
+        + a4 * std.f64.sin(8.0 * xi_p) * std.f64.cosh(8.0 * eta_p)
+
+    let eta = eta_p
+        + a1 * std.f64.cos(2.0 * xi_p) * std.f64.sinh(2.0 * eta_p)
+        + a2 * std.f64.cos(4.0 * xi_p) * std.f64.sinh(4.0 * eta_p)
+        + a3 * std.f64.cos(6.0 * xi_p) * std.f64.sinh(6.0 * eta_p)
+        + a4 * std.f64.cos(8.0 * xi_p) * std.f64.sinh(8.0 * eta_p)
+
+    let easting = e0 + k0 * big_a * eta
+    let northing = n0 + k0 * big_a * xi
+    geo_core.Coord2D { x: easting, y: northing }
+}
+
+/// Inverse UTM (easting_m, northing_m) -> WGS84 (lon_deg, lat_deg) for `zone` in `1..=60`.
+pub fn utm_to_wgs84(easting: f64, northing: f64, zone: u32, northern: bool) -> geo_core.Coord2D fails { CrsError } {
+    if zone < 1 || zone > 60 {
+        fail .UnknownEpsg
+    }
+    if !easting.is_finite() || !northing.is_finite() {
+        fail .InvalidCoordinate
+    }
+    let k0 = 0.9996
+    let e0 = 500000.0
+    let n0 = if northern { 0.0 } else { 10000000.0 }
+    let lon0_deg = (6 * zone.to_i64() - 183).to_f64()
+
+    let n = WGS84_F / (2.0 - WGS84_F)
+    let n2 = n * n
+    let n3 = n2 * n
+    let n4 = n3 * n
+    let big_a = (WGS84_A / (1.0 + n)) * (1.0 + n2 / 4.0 + n4 / 64.0)
+
+    // Inverse Krüger series coefficients beta_1..beta_4
+    let b1 = 0.5 * n - (2.0 / 3.0) * n2 + (37.0 / 96.0) * n3 - (1.0 / 360.0) * n4
+    let b2 = (1.0 / 48.0) * n2 + (1.0 / 15.0) * n3 - (437.0 / 1440.0) * n4
+    let b3 = (17.0 / 480.0) * n3 - (37.0 / 840.0) * n4
+    let b4 = (4397.0 / 161280.0) * n4
+
+    // Conformal latitude -> geodetic latitude series delta_1..delta_4
+    let d1 = 2.0 * n - (2.0 / 3.0) * n2 - 2.0 * n3 + (116.0 / 45.0) * n4
+    let d2 = (7.0 / 3.0) * n2 - (8.0 / 5.0) * n3 - (227.0 / 45.0) * n4
+    let d3 = (56.0 / 15.0) * n3 - (136.0 / 35.0) * n4
+    let d4 = (4279.0 / 630.0) * n4
+
+    let xi = (northing - n0) / (k0 * big_a)
+    let eta = (easting - e0) / (k0 * big_a)
+
+    let xi_p = xi
+        - b1 * std.f64.sin(2.0 * xi) * std.f64.cosh(2.0 * eta)
+        - b2 * std.f64.sin(4.0 * xi) * std.f64.cosh(4.0 * eta)
+        - b3 * std.f64.sin(6.0 * xi) * std.f64.cosh(6.0 * eta)
+        - b4 * std.f64.sin(8.0 * xi) * std.f64.cosh(8.0 * eta)
+
+    let eta_p = eta
+        - b1 * std.f64.cos(2.0 * xi) * std.f64.sinh(2.0 * eta)
+        - b2 * std.f64.cos(4.0 * xi) * std.f64.sinh(4.0 * eta)
+        - b3 * std.f64.cos(6.0 * xi) * std.f64.sinh(6.0 * eta)
+        - b4 * std.f64.cos(8.0 * xi) * std.f64.sinh(8.0 * eta)
+
+    let chi = std.f64.asin(std.f64.sin(xi_p) / std.f64.cosh(eta_p))
+    let phi = chi
+        + d1 * std.f64.sin(2.0 * chi)
+        + d2 * std.f64.sin(4.0 * chi)
+        + d3 * std.f64.sin(6.0 * chi)
+        + d4 * std.f64.sin(8.0 * chi)
+
+    let dlam = std.f64.atan2(std.f64.sinh(eta_p), std.f64.cos(xi_p))
+    geo_core.Coord2D {
+        x: lon0_deg + dlam * RAD_TO_DEG
+        y: phi * RAD_TO_DEG
+    }
+}
+
+/// Internal resolved projection identifier for fast monomorphic `Transformer` dispatch.
+@derive(Copy, Eq, Show)
+priv enum NativeProj {
+    Wgs84
+    WebMercator
+    Utm { zone: u32, northern: bool }
+}
+
+priv fn resolve_native_proj(crs: geo_core.Crs) -> NativeProj fails { CrsError } {
+    let .Some(code) = crs.epsg_code() else { fail .UnsupportedProjection }
+    if code == 4326 {
+        .Wgs84
+    } else if code == 3857 {
+        .WebMercator
+    } else if code >= 32601 && code <= 32660 {
+        .Utm { zone: code - 32600, northern: true }
+    } else if code >= 32701 && code <= 32760 {
+        .Utm { zone: code - 32700, northern: false }
+    } else {
+        fail .UnsupportedProjection
+    }
+}
+
+/// Axis-order-aware coordinate transformer between any two natively supported CRS definitions.
+@derive(Copy, Eq, Show)
+pub struct Transformer {
+    priv src: NativeProj
+    priv dst: NativeProj
+    priv swap_in: bool
+    priv swap_out: bool
+}
+
+pub fn Transformer.new(src_crs: geo_core.Crs, dst_crs: geo_core.Crs) -> Transformer fails { CrsError } {
+    let src = resolve_native_proj(src_crs)?
+    let dst = resolve_native_proj(dst_crs)?
+    let swap_in = src_crs.axis_order is .NorthEast
+    let swap_out = dst_crs.axis_order is .NorthEast
+    Transformer { src, dst, swap_in, swap_out }
+}
+
+pub fn Transformer.from_epsg(src_epsg: u32, dst_epsg: u32) -> Transformer fails { CrsError } {
+    let s = crs_from_epsg(src_epsg)?
+    let d = crs_from_epsg(dst_epsg)?
+    Transformer.new(s, d)?
+}
+
+pub fn Transformer.transform_point(tx: Transformer, p: geo_core.Coord2D) -> geo_core.Coord2D fails { CrsError } {
+    let in_p = if tx.swap_in { geo_core.Coord2D { x: p.y, y: p.x } } else { p }
+    let out_en = if tx.src == tx.dst {
+        if !in_p.is_finite() { fail .InvalidCoordinate }
+        in_p
+    } else {
+        // Step 1: Convert source -> WGS84 (lon, lat)
+        let wgs = match tx.src {
+            .Wgs84 => in_p
+            .WebMercator => web_mercator_to_wgs84(in_p.x, in_p.y)?
+            .Utm { zone, northern } => utm_to_wgs84(in_p.x, in_p.y, zone, northern)?
+        }
+        // Step 2: Convert WGS84 -> destination
+        match tx.dst {
+            .Wgs84 => wgs
+            .WebMercator => wgs84_to_web_mercator(wgs.x, wgs.y)?
+            .Utm { zone, northern } => wgs84_to_utm(wgs.x, wgs.y, zone, northern)?
+        }
+    }
+    if tx.swap_out { geo_core.Coord2D { x: out_en.y, y: out_en.x } } else { out_en }
+}
+
+/// Zero-allocation slice transformation into preallocated `out`.
+pub fn Transformer.transform_slice(tx: Transformer, pts: [geo_core.Coord2D], mut out: [geo_core.Coord2D]) -> () fails { CrsError } requires pts.len() == out.len() {
+    for i in 0..pts.len() {
+        out[i] = tx.transform_point(pts[i])?
+    }
+}
+
+/// Transforms a bounding box by densifying all 4 edges (`steps` segments per edge) to capture curvature.
+pub fn Transformer.transform_bbox(tx: Transformer, bb: geo_core.BBox, steps: u32) -> geo_core.BBox fails { CrsError } {
+    let n = std.num.max(1u32, steps).to_u64()
+    let nf = n.to_f64()
+    let first = tx.transform_point(geo_core.Coord2D { x: bb.min_x, y: bb.min_y })?
+    let min_x = first.x
+    let min_y = first.y
+    let max_x = first.x
+    let max_y = first.y
+
+    for i in 0..=n {
+        let t = i.to_f64() / nf
+        let x_edge = bb.min_x + t * (bb.max_x - bb.min_x)
+        let y_edge = bb.min_y + t * (bb.max_y - bb.min_y)
+        let samples: [geo_core.Coord2D; 4] = [
+            geo_core.Coord2D { x: x_edge, y: bb.min_y },
+            geo_core.Coord2D { x: x_edge, y: bb.max_y },
+            geo_core.Coord2D { x: bb.min_x, y: y_edge },
+            geo_core.Coord2D { x: bb.max_x, y: y_edge },
+        ]
+        for s in 0..4 {
+            let p = tx.transform_point(samples[s])?
+            if p.x < min_x { min_x = p.x }
+            if p.y < min_y { min_y = p.y }
+            if p.x > max_x { max_x = p.x }
+            if p.y > max_y { max_y = p.y }
+        }
+    }
+    geo_core.BBox { min_x, min_y, max_x, max_y }
+}

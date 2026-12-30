@@ -1,0 +1,17 @@
+Package {
+    name: "geo_cli"
+    version: "0.1.0"
+    entry: "geo_cli.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "geo_core" }
+        Dep { name: "geo_numeric" }
+        Dep { name: "geo_raster" }
+        Dep { name: "geo_geometry" }
+        Dep { name: "geo_vector" }
+        Dep { name: "geo_crs" }
+        Dep { name: "geo_index" }
+        Dep { name: "geo_remote" }
+        Dep { name: "geo_io", caps: [.Fs] }
+    ]
+}

@@ -3,6 +3,15 @@
 All notable changes to BloodGeo will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning once `v0.1.0` is tagged.
 
+## [0.1.0] — Milestone M1 Vertical Slice (Phases 0–6a + MVP CLI)
+
+### Added
+- **`pkg/geo_crs` (`caps: []`):** Native EPSG registry (`4326`, `3857`, WGS84 UTM `32601..32660`/`32701..32760`), explicit linear/angular unit conversions, exact-origin Web Mercator, Krüger/Karney 4th-order conformal UTM forward/inverse, axis-order-aware `Transformer` (`transform_point`, zero-alloc `transform_slice`, densified `transform_bbox`), spherical Haversine (`spherical_distance_m`), and WGS84 ellipsoidal Vincenty geodesic distance (`geodesic_distance_m`). Validated against PROJ `9.5.1` (`pyproj 3.7.2`): max error `3.73e-9 m` (Web Mercator), `1.58e-7 m` (UTM), `1.19e-5 m` (geodesic).
+- **`pkg/geo_index` (`caps: []`):** Bulk-loaded flat-arena `StrTree` (iterative bbox/point search + exact best-first min-heap `nearest_k`), dynamic quadratic-split `RTree` (`insert`, `delete`, `update`, `search_bbox`, `nearest_k`), and base32 Geohash (`geohash_encode`, `geohash_decode_bbox`). Validated 100% exact against Shapely `2.1.2` `STRtree`.
+- **`pkg/geo_remote` (`caps: []`):** Native spectral indices (`ndvi`, `ndwi`, `mndwi`, `ndbi`, `nbr`, `bsi`, `savi`, `evi`, `ndvi_rasters`) with strict NoData/NaN/zero-denominator masking and multitemporal spectral index differencing (`detect_index_change`) enforcing matching CRS and pixel grids. Validated bit-exact (`f32`) against NumPy `2.4.6`.
+- **`cli/` (`geo_cli`, `bloodgeo` v0.1.0 binary ~1.2 MiB):** Standalone CLI exposing `info`, `inspect`, `stats`, `calc`, `clip`, `translate`, `transform`, `ndvi`, `change-detect`, `drivers`, and `benchmark` with human-readable and structured `--json` output, delegating all computation to `pkg/geo_*`.
+- **Differential suite (`tests/differential/verify_phase456_v01.py`):** Automated validation against PROJ, Shapely, and NumPy integrated into GitHub Actions CI and Release workflows.
+
 ## [Unreleased] — Phase 3a (Vector, Geometry Engine & Priority-0 Vector Drivers)
 
 ### Added

@@ -1,0 +1,172 @@
+namespace geo_remote
+
+/// Default denominator epsilon guarding spectral indices against 0/0 singularities.
+pub const DEFAULT_INDEX_EPS: f64 = 1e-12
+
+/// Default float NoData sentinel emitted for masked or singular spectral index pixels.
+pub const DEFAULT_INDEX_NODATA: geo_core.NoData = geo_core.NoData.Float(-9999.0)
+
+priv fn index_nodata_f32(nd: geo_core.NoData) -> f32 {
+    match nd {
+        .Float(v) => v.to_f32()
+        .Int(v) => v.to_f32()
+        .UInt(v) => v.to_f32()
+        .None => std.f32.NAN
+    }
+}
+
+/// Normalized Difference Vegetation Index: `(NIR - Red) / (NIR + Red)`.
+/// Nominal range `[-1, 1]`; requires reflectance-scaled NIR & Red bands on matching grids.
+pub fn ndvi(nir: geo_raster.RasterBand, red: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    geo_raster.normalized_diff_bands(nir, red, out_nodata, DEFAULT_INDEX_EPS)?
+}
+
+/// Normalized Difference Water Index (McFeeters, 1996): `(Green - NIR) / (Green + NIR)`.
+pub fn ndwi(green: geo_raster.RasterBand, nir: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    geo_raster.normalized_diff_bands(green, nir, out_nodata, DEFAULT_INDEX_EPS)?
+}
+
+/// Modified Normalized Difference Water Index (Xu, 2006): `(Green - SWIR1) / (Green + SWIR1)`.
+pub fn mndwi(green: geo_raster.RasterBand, swir1: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    geo_raster.normalized_diff_bands(green, swir1, out_nodata, DEFAULT_INDEX_EPS)?
+}
+
+/// Normalized Difference Built-up Index (Zha et al., 2003): `(SWIR1 - NIR) / (SWIR1 + NIR)`.
+pub fn ndbi(swir1: geo_raster.RasterBand, nir: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    geo_raster.normalized_diff_bands(swir1, nir, out_nodata, DEFAULT_INDEX_EPS)?
+}
+
+/// Normalized Burn Ratio: `(NIR - SWIR2) / (NIR + SWIR2)`.
+pub fn nbr(nir: geo_raster.RasterBand, swir2: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    geo_raster.normalized_diff_bands(nir, swir2, out_nodata, DEFAULT_INDEX_EPS)?
+}
+
+/// Bare Soil Index (Rikimaru et al., 2002):
+///   `BSI = ((SWIR1 + Red) - (NIR + Blue)) / ((SWIR1 + Red) + (NIR + Blue))`
+pub fn bsi(
+    swir1: geo_raster.RasterBand,
+    red: geo_raster.RasterBand,
+    nir: geo_raster.RasterBand,
+    blue: geo_raster.RasterBand,
+    out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA,
+) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    let w = swir1.width
+    let h = swir1.height
+    if red.width != w || red.height != h || nir.width != w || nir.height != h || blue.width != w || blue.height != h {
+        fail .GridMismatch
+    }
+    let n = swir1.pixel_count()
+    let fill = index_nodata_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !swir1.is_valid_at(i)? || !red.is_valid_at(i)? || !nir.is_valid_at(i)? || !blue.is_valid_at(i)? {
+            mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let sw = swir1.data.get_f64(i)?
+            let rd = red.data.get_f64(i)?
+            let nr = nir.data.get_f64(i)?
+            let bl = blue.data.get_f64(i)?
+            let num = (sw + rd) - (nr + bl)
+            let den = (sw + rd) + (nr + bl)
+            if den.abs() <= DEFAULT_INDEX_EPS {
+                mask.set_valid(i, false)?
+                out.push(fill)
+            } else {
+                out.push((num / den).to_f32())
+            }
+        }
+    }
+    let band = geo_raster.RasterBand.from_f32(1, w, h, move out, out_nodata)?
+    geo_raster.RasterBand { mask: .Some(mask), ..band }
+}
+
+/// Soil Adjusted Vegetation Index (Huete, 1988): `(1 + L) * (NIR - Red) / (NIR + Red + L)`.
+/// Requires surface reflectance inputs in `[0, 1]`; default `l_factor = 0.5`.
+pub fn savi(
+    nir: geo_raster.RasterBand,
+    red: geo_raster.RasterBand,
+    l_factor: f64 = 0.5,
+    out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA,
+) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    if nir.width != red.width || nir.height != red.height {
+        fail .GridMismatch
+    }
+    if !l_factor.is_finite() || l_factor < 0.0 {
+        fail .InvalidArgument
+    }
+    let n = nir.pixel_count()
+    let fill = index_nodata_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !nir.is_valid_at(i)? || !red.is_valid_at(i)? {
+            mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let nr = nir.data.get_f64(i)?
+            let rd = red.data.get_f64(i)?
+            let den = nr + rd + l_factor
+            if den.abs() <= DEFAULT_INDEX_EPS {
+                mask.set_valid(i, false)?
+                out.push(fill)
+            } else {
+                out.push(((1.0 + l_factor) * (nr - rd) / den).to_f32())
+            }
+        }
+    }
+    let band = geo_raster.RasterBand.from_f32(1, nir.width, nir.height, move out, out_nodata)?
+    geo_raster.RasterBand { mask: .Some(mask), ..band }
+}
+
+/// Enhanced Vegetation Index (Huete et al., 2002):
+///   `EVI = 2.5 * (NIR - Red) / (NIR + 6.0 * Red - 7.5 * Blue + 1.0)`
+/// Requires surface reflectance scaled to `[0, 1]`.
+pub fn evi(
+    nir: geo_raster.RasterBand,
+    red: geo_raster.RasterBand,
+    blue: geo_raster.RasterBand,
+    out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA,
+) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    let w = nir.width
+    let h = nir.height
+    if red.width != w || red.height != h || blue.width != w || blue.height != h {
+        fail .GridMismatch
+    }
+    let n = nir.pixel_count()
+    let fill = index_nodata_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !nir.is_valid_at(i)? || !red.is_valid_at(i)? || !blue.is_valid_at(i)? {
+            mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let nr = nir.data.get_f64(i)?
+            let rd = red.data.get_f64(i)?
+            let bl = blue.data.get_f64(i)?
+            let den = nr + 6.0 * rd - 7.5 * bl + 1.0
+            if den.abs() <= DEFAULT_INDEX_EPS {
+                mask.set_valid(i, false)?
+                out.push(fill)
+            } else {
+                out.push((2.5 * (nr - rd) / den).to_f32())
+            }
+        }
+    }
+    let band = geo_raster.RasterBand.from_f32(1, w, h, move out, out_nodata)?
+    geo_raster.RasterBand { mask: .Some(mask), ..band }
+}
+
+/// Computes NDVI from two aligned single-band rasters, enforcing CRS & grid match.
+pub fn ndvi_rasters(nir_raster: geo_raster.Raster, red_raster: geo_raster.Raster, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.Raster fails { geo_core.GeoError } {
+    if !geo_core.Crs.is_compatible(nir_raster.crs, red_raster.crs) {
+        fail .CrsMismatch
+    }
+    if !geo_raster.Raster.grid_matches(nir_raster, red_raster) {
+        fail .GridMismatch
+    }
+    let band = ndvi(nir_raster.bands[0], red_raster.bands[0], out_nodata)?
+    geo_raster.Raster.single_band(nir_raster.transform, nir_raster.crs.clone(), move band)?
+}

@@ -1,0 +1,347 @@
+namespace geo_index
+
+// ============================================================================
+// Dynamic R-Tree (Quadratic Split, Flat Vec Arena, Iterative Traversal)
+// Supports insert, delete, update, bbox search, and exact best-first k-NN.
+// ============================================================================
+
+priv struct RNode {
+    bounds: geo_core.BBox
+    is_leaf: bool
+    entries: Vec<IndexEntry>
+    children: Vec<u32>
+}
+
+pub struct RTree {
+    priv nodes: Vec<RNode>
+    priv root: Option<u32>
+    priv max_entries: u64
+    priv count: u64
+}
+
+pub fn RTree.new(max_entries: u64 = 16) -> RTree {
+    RTree {
+        nodes: Vec.new<RNode>()
+        root: .None
+        max_entries: std.num.max(4u64, max_entries)
+        count: 0
+    }
+}
+
+pub fn RTree.len(t: RTree) -> u64 { t.count }
+pub fn RTree.is_empty(t: RTree) -> bool { t.count == 0 }
+
+priv fn recompute_node_bounds(nodes: [RNode], node: RNode) -> Option<geo_core.BBox> {
+    if node.is_leaf {
+        if node.entries.is_empty() { return .None }
+        let bb = node.entries[0].bounds
+        for i in 1..node.entries.len() { bb = geo_core.BBox.union(bb, node.entries[i].bounds) }
+        .Some(bb)
+    } else {
+        if node.children.is_empty() { return .None }
+        let bb = nodes[node.children[0].to_u64()].bounds
+        for i in 1..node.children.len() { bb = geo_core.BBox.union(bb, nodes[node.children[i].to_u64()].bounds) }
+        .Some(bb)
+    }
+}
+
+priv fn choose_best_child(nodes: [RNode], children: [u32], target: geo_core.BBox) -> u64 {
+    let best_pos: u64 = 0
+    let best_enlarge = std.f64.INFINITY
+    let best_area = std.f64.INFINITY
+    for i in 0..children.len() {
+        let cb = nodes[children[i].to_u64()].bounds
+        let area = cb.area()
+        let enlarged = geo_core.BBox.union(cb, target).area() - area
+        if enlarged < best_enlarge || (enlarged == best_enlarge && area < best_area) {
+            best_enlarge = enlarged
+            best_area = area
+            best_pos = i
+        }
+    }
+    best_pos
+}
+
+/// Quadratic split on leaf entries returning `(left_node, right_node)`.
+priv fn split_leaf_entries(items: [IndexEntry], min_fill: u64) -> (RNode, RNode) {
+    let n = items.len()
+    // Pick seeds maximizing wasted area `area(union(i, j)) - area(i) - area(j)`
+    let s1: u64 = 0
+    let s2: u64 = 1
+    let worst = std.f64.NEG_INFINITY
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let waste = geo_core.BBox.union(items[i].bounds, items[j].bounds).area()
+                - items[i].bounds.area()
+                - items[j].bounds.area()
+            if waste > worst {
+                worst = waste
+                s1 = i
+                s2 = j
+            }
+        }
+    }
+    let g1 = Vec.with_capacity<IndexEntry>(n)
+    let g2 = Vec.with_capacity<IndexEntry>(n)
+    g1.push(items[s1])
+    g2.push(items[s2])
+    let b1 = items[s1].bounds
+    let b2 = items[s2].bounds
+
+    for i in 0..n {
+        if i == s1 || i == s2 { continue }
+        let rem = n - i
+        if g1.len() + rem <= min_fill {
+            g1.push(items[i])
+            b1 = geo_core.BBox.union(b1, items[i].bounds)
+        } else if g2.len() + rem <= min_fill {
+            g2.push(items[i])
+            b2 = geo_core.BBox.union(b2, items[i].bounds)
+        } else {
+            let e1 = geo_core.BBox.union(b1, items[i].bounds).area() - b1.area()
+            let e2 = geo_core.BBox.union(b2, items[i].bounds).area() - b2.area()
+            if e1 < e2 || (e1 == e2 && b1.area() <= b2.area()) {
+                g1.push(items[i])
+                b1 = geo_core.BBox.union(b1, items[i].bounds)
+            } else {
+                g2.push(items[i])
+                b2 = geo_core.BBox.union(b2, items[i].bounds)
+            }
+        }
+    }
+    (
+        RNode { bounds: b1, is_leaf: true, entries: g1, children: [] },
+        RNode { bounds: b2, is_leaf: true, entries: g2, children: [] },
+    )
+}
+
+priv fn split_internal_children(nodes: [RNode], child_ids: [u32], min_fill: u64) -> (RNode, RNode) {
+    let n = child_ids.len()
+    let s1: u64 = 0
+    let s2: u64 = 1
+    let worst = std.f64.NEG_INFINITY
+    for i in 0..n {
+        let bi = nodes[child_ids[i].to_u64()].bounds
+        for j in (i + 1)..n {
+            let bj = nodes[child_ids[j].to_u64()].bounds
+            let waste = geo_core.BBox.union(bi, bj).area() - bi.area() - bj.area()
+            if waste > worst {
+                worst = waste
+                s1 = i
+                s2 = j
+            }
+        }
+    }
+    let g1 = Vec.with_capacity<u32>(n)
+    let g2 = Vec.with_capacity<u32>(n)
+    g1.push(child_ids[s1])
+    g2.push(child_ids[s2])
+    let b1 = nodes[child_ids[s1].to_u64()].bounds
+    let b2 = nodes[child_ids[s2].to_u64()].bounds
+
+    for i in 0..n {
+        if i == s1 || i == s2 { continue }
+        let rem = n - i
+        let bi = nodes[child_ids[i].to_u64()].bounds
+        if g1.len() + rem <= min_fill {
+            g1.push(child_ids[i])
+            b1 = geo_core.BBox.union(b1, bi)
+        } else if g2.len() + rem <= min_fill {
+            g2.push(child_ids[i])
+            b2 = geo_core.BBox.union(b2, bi)
+        } else {
+            let e1 = geo_core.BBox.union(b1, bi).area() - b1.area()
+            let e2 = geo_core.BBox.union(b2, bi).area() - b2.area()
+            if e1 < e2 || (e1 == e2 && b1.area() <= b2.area()) {
+                g1.push(child_ids[i])
+                b1 = geo_core.BBox.union(b1, bi)
+            } else {
+                g2.push(child_ids[i])
+                b2 = geo_core.BBox.union(b2, bi)
+            }
+        }
+    }
+    (
+        RNode { bounds: b1, is_leaf: false, entries: [], children: g1 },
+        RNode { bounds: b2, is_leaf: false, entries: [], children: g2 },
+    )
+}
+
+/// Inserts `entry` into the dynamic R-Tree, splitting overflowing nodes upward iteratively.
+pub fn RTree.insert(mut t: RTree, entry: IndexEntry) {
+    t.count += 1
+    let .Some(root_idx) = t.root else {
+        let entries = Vec.with_capacity<IndexEntry>(t.max_entries + 1)
+        entries.push(entry)
+        t.nodes.push(RNode { bounds: entry.bounds, is_leaf: true, entries, children: [] })
+        t.root = .Some(0)
+        return
+    }
+
+    // Descend iteratively recording path from root -> leaf.
+    let path = Vec.with_capacity<u32>(32)
+    let cur = root_idx
+    while true {
+        path.push(cur)
+        if t.nodes[cur.to_u64()].is_leaf {
+            break
+        }
+        let best_i = choose_best_child(t.nodes.view_of(), t.nodes[cur.to_u64()].children.view_of(), entry.bounds)
+        cur = t.nodes[cur.to_u64()].children[best_i]
+    }
+
+    // Insert into leaf and propagate splits upward.
+    let leaf_idx = cur.to_u64()
+    t.nodes[leaf_idx].entries.push(entry)
+    t.nodes[leaf_idx].bounds = geo_core.BBox.union(t.nodes[leaf_idx].bounds, entry.bounds)
+
+    let min_fill = std.num.max(2u64, t.max_entries / 2)
+    let pending_sibling: Option<u32> = .None
+
+    loop (p_len: u64 = path.len()) {
+        if p_len == 0 { break }
+        let idx = path[p_len - 1].to_u64()
+        if pending_sibling is .Some(sib) {
+            t.nodes[idx].children.push(sib)
+            pending_sibling = .None
+        }
+        if recompute_node_bounds(t.nodes.view_of(), t.nodes[idx]) is .Some(nb) {
+            t.nodes[idx].bounds = nb
+        }
+        let over = if t.nodes[idx].is_leaf {
+            t.nodes[idx].entries.len() > t.max_entries
+        } else {
+            t.nodes[idx].children.len() > t.max_entries
+        }
+        if over {
+            let (left_node, right_node) = if t.nodes[idx].is_leaf {
+                split_leaf_entries(t.nodes[idx].entries.view_of(), min_fill)
+            } else {
+                split_internal_children(t.nodes.view_of(), t.nodes[idx].children.view_of(), min_fill)
+            }
+            t.nodes[idx] = move left_node
+            let sib_id = t.nodes.len().to_u32()
+            t.nodes.push(move right_node)
+            pending_sibling = .Some(sib_id)
+        }
+        continue(p_len - 1)
+    }
+
+    // Root split -> create new root above old root and its new sibling.
+    if pending_sibling is .Some(sib) {
+        let old_root = root_idx
+        let rb = geo_core.BBox.union(t.nodes[old_root.to_u64()].bounds, t.nodes[sib.to_u64()].bounds)
+        let children: Vec<u32> = [old_root, sib]
+        let new_root = t.nodes.len().to_u32()
+        t.nodes.push(RNode { bounds: rb, is_leaf: false, entries: [], children })
+        t.root = .Some(new_root)
+    }
+}
+
+/// Deletes the first entry matching `(id, bounds)` and tightens ancestor bounding boxes.
+pub fn RTree.delete(mut t: RTree, id: u64, bounds: geo_core.BBox) -> bool {
+    let .Some(root_idx) = t.root else { return false }
+    // Iterative DFS keeping ancestor chain for bounds tightening upon deletion.
+    let stack = Vec.with_capacity<u32>(64)
+    stack.push(root_idx)
+    while (try stack.pop()).ok() is .Some(nidx) {
+        let u = nidx.to_u64()
+        if !t.nodes[u].bounds.intersects(bounds) {
+            continue
+        }
+        if t.nodes[u].is_leaf {
+            let found_pos: Option<u64> = .None
+            for i in 0..t.nodes[u].entries.len() {
+                if t.nodes[u].entries[i].id == id && t.nodes[u].entries[i].bounds == bounds {
+                    found_pos = .Some(i)
+                    break
+                }
+            }
+            if found_pos is .Some(pos) {
+                let last_idx = t.nodes[u].entries.len() - 1
+                if pos != last_idx {
+                    t.nodes[u].entries[pos] = t.nodes[u].entries[last_idx]
+                }
+                t.nodes[u].entries.truncate(last_idx)
+                t.count -= 1
+                if recompute_node_bounds(t.nodes.view_of(), t.nodes[u]) is .Some(nb) {
+                    t.nodes[u].bounds = nb
+                }
+                return true
+            }
+        } else {
+            for i in 0..t.nodes[u].children.len() {
+                stack.push(t.nodes[u].children[i])
+            }
+        }
+    }
+    false
+}
+
+/// Updates an entry's bounding box in the dynamic R-Tree.
+pub fn RTree.update(mut t: RTree, id: u64, old_bounds: geo_core.BBox, new_bounds: geo_core.BBox) -> bool {
+    if t.delete(id, old_bounds) {
+        t.insert(IndexEntry { bounds: new_bounds, id })
+        true
+    } else {
+        false
+    }
+}
+
+/// Iterative bounding-box search appending matching IDs into `out_ids`.
+pub fn RTree.search_bbox(t: RTree, query: geo_core.BBox, mut out_ids: Vec<u64>) {
+    let .Some(root_idx) = t.root else { return }
+    let stack = Vec.with_capacity<u32>(64)
+    stack.push(root_idx)
+    while (try stack.pop()).ok() is .Some(nidx) {
+        let node = t.nodes[nidx.to_u64()]
+        if !node.bounds.intersects(query) {
+            continue
+        }
+        if node.is_leaf {
+            for i in 0..node.entries.len() {
+                if node.entries[i].bounds.intersects(query) {
+                    out_ids.push(node.entries[i].id)
+                }
+            }
+        } else {
+            for i in 0..node.children.len() {
+                stack.push(node.children[i])
+            }
+        }
+    }
+}
+
+/// Exact best-first k-nearest-neighbor search on the dynamic R-Tree.
+pub fn RTree.nearest_k(t: RTree, p: geo_core.Coord2D, k: u64) -> Vec<Neighbor> {
+    let out = Vec.with_capacity<Neighbor>(k)
+    if k == 0 { return out }
+    let .Some(root_idx) = t.root else { return out }
+
+    let pq = Vec.with_capacity<HeapItem>(64)
+    let rd = bbox_point_dist_sq(p, t.nodes[root_idx.to_u64()].bounds)
+    heap_push(mut pq, HeapItem { dist_sq: rd, is_entry: false, index: root_idx, tie_id: 0 })
+
+    while out.len() < k {
+        let .Some(cur) = heap_pop(mut pq) else { break }
+        if cur.is_entry {
+            out.push(Neighbor { id: cur.tie_id, distance_sq: cur.dist_sq })
+        } else {
+            let node = t.nodes[cur.index.to_u64()]
+            if node.is_leaf {
+                for i in 0..node.entries.len() {
+                    let ent = node.entries[i]
+                    let d = bbox_point_dist_sq(p, ent.bounds)
+                    heap_push(mut pq, HeapItem { dist_sq: d, is_entry: true, index: i.to_u32(), tie_id: ent.id })
+                }
+            } else {
+                for i in 0..node.children.len() {
+                    let cid = node.children[i]
+                    let d = bbox_point_dist_sq(p, t.nodes[cid.to_u64()].bounds)
+                    heap_push(mut pq, HeapItem { dist_sq: d, is_entry: false, index: cid, tie_id: cid.to_u64() })
+                }
+            }
+        }
+    }
+    out
+}

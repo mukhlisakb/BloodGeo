@@ -1,0 +1,82 @@
+namespace geo_crs
+
+/// Typed CRS and coordinate transformation errors.
+@derive(Copy, Eq, Show)
+pub enum CrsError {
+    UnknownEpsg
+    UnsupportedProjection
+    DomainOutOfRange
+    ConvergenceFailed
+    InvalidCoordinate
+    AxisOrderAmbiguous
+}
+
+/// Resolves native built-in EPSG codes (`4326`, `3857`, WGS84 UTM `32601..32660` & `32701..32760`).
+pub fn crs_from_epsg(code: u32) -> geo_core.Crs fails { CrsError } {
+    if code == 4326 {
+        return geo_core.Crs.wgs84()
+    }
+    if code == 3857 {
+        return geo_core.Crs.web_mercator()
+    }
+    if code >= 32601 && code <= 32660 {
+        let zone = code - 32600
+        return geo_core.Crs {
+            authority: .Some(geo_core.AuthorityCode.epsg(code))
+            name: "WGS 84 / UTM zone ${zone}N"
+            kind: .Projected
+            axis_order: .EastNorth
+            unit: .Linear(.Meter)
+            ellipsoid: .Some(geo_core.ELLIPSOID_WGS84)
+            wkt: .None
+        }
+    }
+    if code >= 32701 && code <= 32760 {
+        let zone = code - 32700
+        return geo_core.Crs {
+            authority: .Some(geo_core.AuthorityCode.epsg(code))
+            name: "WGS 84 / UTM zone ${zone}S"
+            kind: .Projected
+            axis_order: .EastNorth
+            unit: .Linear(.Meter)
+            ellipsoid: .Some(geo_core.ELLIPSOID_WGS84)
+            wkt: .None
+        }
+    }
+    fail .UnknownEpsg
+}
+
+/// Explicit linear unit conversion (e.g., Meter <-> Kilometer <-> Foot <-> UsSurveyFoot).
+pub fn convert_linear(value: f64, from: geo_core.LinearUnit, to: geo_core.LinearUnit) -> f64 {
+    if from == to {
+        return value
+    }
+    value * (from.meters_per_unit() / to.meters_per_unit())
+}
+
+/// Explicit angular unit conversion (Degree <-> Radian <-> Grad).
+pub fn convert_angular(value: f64, from: geo_core.AngularUnit, to: geo_core.AngularUnit) -> f64 {
+    if from == to {
+        return value
+    }
+    value * (from.radians_per_unit() / to.radians_per_unit())
+}
+
+/// Computes the standard UTM zone `1..=60` for longitude in `[-180, 180]`.
+pub fn utm_zone_for_lon(lon_deg: f64) -> u32 fails { CrsError } {
+    if !lon_deg.is_finite() || lon_deg < -180.0 || lon_deg > 180.0 {
+        fail .DomainOutOfRange
+    }
+    let z = std.f64.floor((lon_deg + 180.0) / 6.0).to_i64() + 1
+    let clamped = std.num.clamp(z, 1, 60)
+    clamped.to_u32()
+}
+
+/// Computes the WGS84 UTM EPSG code (`326xx` North / `327xx` South) for `(lon_deg, lat_deg)`.
+pub fn utm_epsg_for_lon_lat(lon_deg: f64, lat_deg: f64) -> u32 fails { CrsError } {
+    if !lat_deg.is_finite() || lat_deg < -80.0 || lat_deg > 84.0 {
+        fail .DomainOutOfRange
+    }
+    let zone = utm_zone_for_lon(lon_deg)?
+    if lat_deg >= 0.0 { 32600 + zone } else { 32700 + zone }
+}
