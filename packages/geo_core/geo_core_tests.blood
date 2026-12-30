@@ -1,0 +1,161 @@
+namespace geo_core
+
+test "Coord2D/3D/4D finite checks and SoA storage" {
+    let p = Coord2D.new(10.0, 20.0)?
+    let q = Coord2D.new(13.0, 24.0)?
+    assert (Coord2D.planar_distance(p, q) - 5.0).abs() < 1e-12
+    assert (Coord2D.planar_distance_sq(p, q) - 25.0).abs() < 1e-12
+
+    let bad_nan = try { let _ = Coord2D.new(std.f64.NAN, 0.0)?; false } catch { GeoError.InvalidCoordinate => true, _ => ? }
+    let bad_inf = try { let _ = Coord3D.new(0.0, std.f64.INFINITY, 1.0)?; false } catch { GeoError.InvalidCoordinate => true, _ => ? }
+    assert bad_nan && bad_inf
+
+    let batch = Coord2D.SoA.with_capacity(4)
+    batch.push(p)
+    batch.push(q)
+    let v = batch.view_of()
+    assert batch.len() == 2 && v.x[0] == 10.0 && v.y[1] == 24.0
+
+    let c4 = Coord4D.new(1.0, 2.0, 3.0, 4.0)?
+    assert c4.to_2d() == Coord2D { x: 1.0, y: 2.0 }
+    assert c4.to_3d() == Coord3D { x: 1.0, y: 2.0, z: 3.0 }
+    assert CoordDim.XYZM.width() == 4 && CoordDim.XYZM.has_z() && CoordDim.XYZM.has_m()
+    assert CoordDim.XY.width() == 2 && !CoordDim.XY.has_z() && !CoordDim.XY.has_m()
+}
+
+test "BBox algebra and Extent CRS checking" {
+    let a = BBox.new(0.0, 0.0, 10.0, 10.0)?
+    let b = BBox.new(5.0, 5.0, 15.0, 20.0)?
+    let c = BBox.new(20.0, 20.0, 30.0, 30.0)?
+
+    assert a.intersects(b) && !a.intersects(c)
+    assert a.contains_point(Coord2D { x: 5.0, y: 5.0 })
+    assert !a.contains_point(Coord2D { x: 11.0, y: 5.0 })
+    assert a.area() == 100.0
+    assert a.center() == Coord2D { x: 5.0, y: 5.0 }
+
+    let u = BBox.union(a, b)
+    assert u == BBox { min_x: 0.0, min_y: 0.0, max_x: 15.0, max_y: 20.0 }
+    let inter = BBox.intersection(a, b)
+    assert inter == .Some(BBox { min_x: 5.0, min_y: 5.0, max_x: 10.0, max_y: 10.0 })
+    assert BBox.intersection(a, c) is .None
+
+    let inverted = try { let _ = BBox.new(10.0, 0.0, 5.0, 10.0)?; false } catch { GeoError.InvalidExtent => true, _ => ? }
+    assert inverted
+
+    let ext1 = Extent.new(a, Crs.wgs84())
+    let ext2 = Extent.new(b, Crs.web_mercator())
+    let mismatch = try { let _ = Extent.intersects_checked(ext1, ext2)?; false } catch { GeoError.CrsMismatch => true, _ => ? }
+    assert mismatch
+}
+
+test "AffineTransform north-up, rotated, GDAL roundtrip, and singular rejection" {
+    let bounds = BBox.new(500000.0, 3990000.0, 510000.0, 4000000.0)?
+    let gt = AffineTransform.from_bounds(bounds, 1000, 1000)?
+    assert gt.is_north_up() && !gt.is_rotated()
+    let (rx, ry) = gt.resolution()
+    assert (rx - 10.0).abs() < 1e-12 && (ry - 10.0).abs() < 1e-12
+
+    let gdal_arr = gt.to_gdal()
+    let gt2 = AffineTransform.from_gdal(gdal_arr)?
+    assert gt == gt2
+
+    let recovered_bounds = gt.bounds_for_size(1000, 1000)?
+    assert (recovered_bounds.min_x - bounds.min_x).abs() < 1e-9
+    assert (recovered_bounds.max_y - bounds.max_y).abs() < 1e-9
+
+    // Rotated 45-degree transform roundtrip & inversion
+    let s = 10.0 * std.f64.sqrt(0.5)
+    let rot = AffineTransform.new(s, -s, 100.0, s, s, 200.0)?
+    assert rot.is_rotated() && !rot.is_north_up()
+    let inv = rot.invert()?
+    let comp = AffineTransform.compose(rot, inv)
+    assert (comp.a - 1.0).abs() < 1e-12 && comp.b.abs() < 1e-12 && comp.c.abs() < 1e-11
+    assert comp.d.abs() < 1e-12 && (comp.e - 1.0).abs() < 1e-12 && comp.f.abs() < 1e-11
+
+    // Singular transform fails cleanly
+    let sing = AffineTransform.new(1.0, 2.0, 0.0, 2.0, 4.0, 0.0)?
+    let sing_err = try { let _ = sing.invert()?; false } catch { GeoError.SingularTransform => true, _ => ? }
+    assert sing_err
+}
+
+test "TileGrid partition, halo clamping, and ValidityMask bit operations" {
+    let grid = TileGrid.new(513, 257, 256, 256)?
+    assert grid.tiles_x() == 3 && grid.tiles_y() == 2 && grid.tile_count()? == 6
+
+    // Edge tile shrinks to 1x1
+    let edge = grid.tile_window(TileId { col: 2, row: 1 })?
+    assert edge == RasterWindow { col_off: 512, row_off: 256, width: 1, height: 1 }
+
+    // Halo window clamps cleanly to raster boundaries (width 256+2=258 <= 513, height min(256+2, 257)=257)
+    let halo = grid.tile_halo_window(TileId { col: 0, row: 0 }, 2)?
+    assert halo == RasterWindow { col_off: 0, row_off: 0, width: 258, height: 257 }
+
+    // Bit-packed ValidityMask across non-multiple-of-64 lengths
+    let m1 = ValidityMask.all_valid(130)
+    assert m1.len() == 130 && m1.count_valid() == 130
+    m1.set_valid(0, false)?
+    m1.set_valid(64, false)?
+    m1.set_valid(129, false)?
+    assert m1.count_valid() == 127
+    assert !m1.is_valid(64)? && m1.is_valid(65)?
+
+    let inv = m1.invert()
+    assert inv.count_valid() == 3
+    let inter = ValidityMask.and_masks(m1, inv)?
+    assert inter.count_valid() == 0
+    let uni = ValidityMask.or_masks(m1, inv)?
+    assert uni.count_valid() == 130
+}
+
+test "NoData NaN semantics and SecureMap Metadata" {
+    let nd_nan = NoData.Float(std.f64.NAN)
+    assert nd_nan.matches_f64(std.f64.NAN) && !nd_nan.matches_f64(0.0)
+    assert nd_nan.matches_f32(std.f32.NAN) && !nd_nan.matches_f32(1.0f32)
+
+    let nd_sentinel = NoData.Float(-9999.0)
+    assert nd_sentinel.matches_f32(-9999.0f32) && !nd_sentinel.matches_f32(std.f32.NAN)
+
+    let meta = Metadata.new()
+    assert meta.is_empty()
+    meta.set_text("AREA_OR_POINT", "Area")
+    meta.set("SCALE", .Float(0.0001))
+    assert meta.len() == 2 && meta.contains("AREA_OR_POINT")
+    assert meta.get_cloned("AREA_OR_POINT") == .Some(.Text("Area"))
+    let removed = meta.remove("SCALE")
+    assert removed == .Some(.Float(0.0001)) && meta.len() == 1
+}
+
+test "property: AffineTransform pixel <-> world roundtrip" {
+    verify.property(seed: 101, trials: 120) { mut t =>
+        let scale_x = (t.pick(500) + 1).to_f64() * 0.25
+        let scale_y = (t.pick(500) + 1).to_f64() * 0.25
+        let ox = t.pick(10000).to_f64() - 5000.0
+        let oy = t.pick(10000).to_f64() - 5000.0
+        let col = t.pick(4096).to_f64() + 0.5
+        let row = t.pick(4096).to_f64() + 0.5
+        let gt = AffineTransform { a: scale_x, b: 0.0, c: ox, d: 0.0, e: -scale_y, f: oy }
+        let w = gt.pixel_to_world(col, row)
+        let .Ok(back) = try gt.world_to_pixel(w.x, w.y) else { return false }
+        (back.x - col).abs() < 1e-8 && (back.y - row).abs() < 1e-8
+    }
+}
+
+test "property: TileGrid tiles partition raster completely with exact pixel count" {
+    verify.property(seed: 202, trials: 80) { mut t =>
+        let rw = t.pick(1024) + 1
+        let rh = t.pick(1024) + 1
+        let tw = (t.pick(128) + 1).to_u32()
+        let th = (t.pick(128) + 1).to_u32()
+        let .Ok(grid) = try TileGrid.new(rw, rh, tw, th) else { return false }
+        let sum_px: u64 = 0
+        for ty in 0..grid.tiles_y() {
+            for tx in 0..grid.tiles_x() {
+                let .Ok(w) = try grid.tile_window(TileId { col: tx, row: ty }) else { return false }
+                let .Ok(px) = try w.pixel_count() else { return false }
+                sum_px += px
+            }
+        }
+        sum_px == rw * rh
+    }
+}

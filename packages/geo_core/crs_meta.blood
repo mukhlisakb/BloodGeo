@@ -1,0 +1,188 @@
+namespace geo_core
+
+/// Standard authority namespaces for CRS identifiers.
+@derive(Copy, Eq, Show)
+pub enum Authority {
+    Epsg
+    Ogc
+    Esri
+    Custom
+}
+
+@derive(Copy, Eq, Show)
+pub struct AuthorityCode {
+    pub authority: Authority
+    pub code: u32
+}
+
+pub fn AuthorityCode.epsg(code: u32) -> AuthorityCode {
+    AuthorityCode { authority: .Epsg, code }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CrsKind {
+    Geographic2D
+    Geographic3D
+    Projected
+    Vertical
+    Compound
+    LocalEngineering
+    Unknown
+}
+
+/// Explicit coordinate axis ordering (never silently assumed).
+@derive(Copy, Eq, Show)
+pub enum AxisOrder {
+    /// GIS / GeoJSON / raster convention: (Longitude, Latitude) or (Easting, Northing).
+    EastNorth
+    /// EPSG geographic authority convention: (Latitude, Longitude) or (Northing, Easting).
+    NorthEast
+    WestSouth
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinearUnit {
+    Meter
+    Kilometer
+    Foot
+    UsSurveyFoot
+}
+
+pub fn LinearUnit.meters_per_unit(u: LinearUnit) -> f64 {
+    match u {
+        .Meter => 1.0
+        .Kilometer => 1000.0
+        .Foot => 0.3048
+        .UsSurveyFoot => 1200.0 / 3937.0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AngularUnit {
+    Degree
+    Radian
+    Grad
+}
+
+pub fn AngularUnit.radians_per_unit(u: AngularUnit) -> f64 {
+    match u {
+        .Degree => std.f64.PI / 180.0
+        .Radian => 1.0
+        .Grad => std.f64.PI / 200.0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CoordUnit {
+    Linear(LinearUnit)
+    Angular(AngularUnit)
+    Unknown
+}
+
+/// Reference ellipsoid defined by semi-major axis `a` (meters) and inverse flattening `inv_f` (0 for sphere).
+@derive(Copy, Eq, Show)
+pub struct Ellipsoid {
+    pub semi_major_a: f64
+    pub inv_flattening: f64
+}
+
+pub const ELLIPSOID_WGS84: Ellipsoid = Ellipsoid {
+    semi_major_a: 6378137.0
+    inv_flattening: 298.257223563
+}
+
+pub const ELLIPSOID_GRS80: Ellipsoid = Ellipsoid {
+    semi_major_a: 6378137.0
+    inv_flattening: 298.257222101
+}
+
+pub const ELLIPSOID_SPHERE_WGS84: Ellipsoid = Ellipsoid {
+    semi_major_a: 6378137.0
+    inv_flattening: 0.0
+}
+
+pub fn Ellipsoid.flattening(e: Ellipsoid) -> f64 {
+    if e.inv_flattening == 0.0 { 0.0 } else { 1.0 / e.inv_flattening }
+}
+
+pub fn Ellipsoid.semi_minor_b(e: Ellipsoid) -> f64 {
+    e.semi_major_a * (1.0 - e.flattening())
+}
+
+pub fn Ellipsoid.eccentricity_sq(e: Ellipsoid) -> f64 {
+    let f = e.flattening()
+    f * (2.0 - f)
+}
+
+/// Core Coordinate Reference System descriptor carried by rasters, vectors, and extents.
+@derive(Eq, Show)
+pub struct Crs {
+    pub authority: Option<AuthorityCode>
+    pub name: str
+    pub kind: CrsKind
+    pub axis_order: AxisOrder
+    pub unit: CoordUnit
+    pub ellipsoid: Option<Ellipsoid>
+    pub wkt: Option<str>
+}
+
+pub fn Crs.wgs84() -> Crs {
+    Crs {
+        authority: .Some(AuthorityCode.epsg(4326))
+        name: "WGS 84"
+        kind: .Geographic2D
+        axis_order: .EastNorth
+        unit: .Angular(.Degree)
+        ellipsoid: .Some(ELLIPSOID_WGS84)
+        wkt: .None
+    }
+}
+
+pub fn Crs.web_mercator() -> Crs {
+    Crs {
+        authority: .Some(AuthorityCode.epsg(3857))
+        name: "WGS 84 / Pseudo-Mercator"
+        kind: .Projected
+        axis_order: .EastNorth
+        unit: .Linear(.Meter)
+        ellipsoid: .Some(ELLIPSOID_WGS84)
+        wkt: .None
+    }
+}
+
+pub fn Crs.unknown() -> Crs {
+    Crs {
+        authority: .None
+        name: "Unknown"
+        kind: .Unknown
+        axis_order: .EastNorth
+        unit: .Unknown
+        ellipsoid: .None
+        wkt: .None
+    }
+}
+
+pub fn Crs.is_geographic(c: Crs) -> bool {
+    c.kind is .Geographic2D | .Geographic3D
+}
+
+pub fn Crs.is_projected(c: Crs) -> bool {
+    c.kind is .Projected
+}
+
+pub fn Crs.epsg_code(c: Crs) -> Option<u32> {
+    if c.authority is .Some(auth) && auth.authority is .Epsg {
+        .Some(auth.code)
+    } else {
+        .None
+    }
+}
+
+/// Checks whether two CRS descriptors are strictly compatible for direct spatial operations.
+pub fn Crs.is_compatible(a: Crs, b: Crs) -> bool {
+    if a.authority is .Some(ca) && b.authority is .Some(cb) {
+        return ca == cb && a.axis_order == b.axis_order
+    }
+    a.kind == b.kind && a.axis_order == b.axis_order && a.unit == b.unit && a.name == b.name
+}

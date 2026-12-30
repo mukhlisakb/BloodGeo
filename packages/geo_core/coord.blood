@@ -1,0 +1,115 @@
+namespace geo_core
+
+/// OGC Simple Features coordinate dimensionality.
+@derive(Copy, Eq, Show)
+pub enum CoordDim {
+    XY
+    XYZ
+    XYM
+    XYZM
+}
+
+pub fn CoordDim.width(d: CoordDim) -> u64 {
+    match d {
+        .XY => 2
+        .XYZ => 3
+        .XYM => 3
+        .XYZM => 4
+    }
+}
+
+pub fn CoordDim.has_z(d: CoordDim) -> bool {
+    d is .XYZ | .XYZM
+}
+
+pub fn CoordDim.has_m(d: CoordDim) -> bool {
+    d is .XYM | .XYZM
+}
+
+/// 2D Cartesian or geographic coordinate (explicitly unit- and CRS-aware at container level).
+/// Derives `std.SoA` for cache-friendly columnar coordinate batches.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct Coord2D {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn Coord2D.new(x: f64, y: f64) -> Coord2D fails { GeoError } {
+    if !x.is_finite() || !y.is_finite() {
+        fail .InvalidCoordinate
+    }
+    Coord2D { x, y }
+}
+
+pub fn Coord2D.origin() -> Coord2D {
+    Coord2D { x: 0.0, y: 0.0 }
+}
+
+pub fn Coord2D.is_finite(c: Coord2D) -> bool {
+    c.x.is_finite() && c.y.is_finite()
+}
+
+pub fn Coord2D.planar_distance_sq(a: Coord2D, b: Coord2D) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    dx * dx + dy * dy
+}
+
+pub fn Coord2D.planar_distance(a: Coord2D, b: Coord2D) -> f64 {
+    std.f64.hypot(b.x - a.x, b.y - a.y)
+}
+
+/// 3D coordinate (X, Y, Z).
+@derive(Copy, Eq, Show, std.SoA)
+pub struct Coord3D {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn Coord3D.new(x: f64, y: f64, z: f64) -> Coord3D fails { GeoError } {
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        fail .InvalidCoordinate
+    }
+    Coord3D { x, y, z }
+}
+
+pub fn Coord3D.to_2d(c: Coord3D) -> Coord2D {
+    Coord2D { x: c.x, y: c.y }
+}
+
+pub fn Coord3D.is_finite(c: Coord3D) -> bool {
+    c.x.is_finite() && c.y.is_finite() && c.z.is_finite()
+}
+
+/// 4D coordinate (X, Y, Z, M) supporting OGC XYZM geometries.
+@derive(Copy, Eq, Show)
+pub struct Coord4D {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub m: f64
+}
+
+pub fn Coord4D.new(x: f64, y: f64, z: f64, m: f64) -> Coord4D fails { GeoError } {
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() || !m.is_finite() {
+        fail .InvalidCoordinate
+    }
+    Coord4D { x, y, z, m }
+}
+
+pub fn Coord4D.from_2d(c: Coord2D) -> Coord4D {
+    Coord4D { x: c.x, y: c.y, z: 0.0, m: 0.0 }
+}
+
+pub fn Coord4D.from_3d(c: Coord3D) -> Coord4D {
+    Coord4D { x: c.x, y: c.y, z: c.z, m: 0.0 }
+}
+
+pub fn Coord4D.to_2d(c: Coord4D) -> Coord2D {
+    Coord2D { x: c.x, y: c.y }
+}
+
+pub fn Coord4D.to_3d(c: Coord4D) -> Coord3D {
+    Coord3D { x: c.x, y: c.y, z: c.z }
+}

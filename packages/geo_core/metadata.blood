@@ -1,0 +1,72 @@
+namespace geo_core
+
+/// Typed metadata value attached to rasters, bands, layers, and datasets.
+@derive(Eq, Show)
+pub enum MetadataValue {
+    Text(str)
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+}
+
+/// Default deterministic SipHash key for pure in-memory metadata maps.
+/// Untrusted file parsers in `geo_io` should construct with `Metadata.new_random()`
+/// (which uses OS randomness via `std.sys.Random`) for HashDoS resistance.
+const DEFAULT_METADATA_SIP_KEY: [u8; 16] = [
+    0x42, 0x6c, 0x6f, 0x6f, 0x64, 0x47, 0x65, 0x6f,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+]
+
+/// Key-value geospatial metadata store backed by `std.SecureMap` (SipHash-1-3).
+pub struct Metadata {
+    priv entries: std.SecureMap<str, MetadataValue>
+}
+
+pub fn Metadata.new() -> Metadata {
+    let key = std.crypto.SipKey.from_bytes(DEFAULT_METADATA_SIP_KEY)
+    Metadata { entries: std.SecureMap.with_key<str, MetadataValue>(key) }
+}
+
+pub fn Metadata.with_key(key: std.crypto.SipKey) -> Metadata {
+    Metadata { entries: std.SecureMap.with_key<str, MetadataValue>(key) }
+}
+
+pub fn Metadata.new_random() -> Metadata needs { std.sys.Random } fails { std.sys.IoError } {
+    Metadata { entries: std.SecureMap.new<str, MetadataValue>()? }
+}
+
+pub fn Metadata.len(m: Metadata) -> u64 {
+    m.entries.len()
+}
+
+pub fn Metadata.is_empty(m: Metadata) -> bool {
+    m.entries.is_empty()
+}
+
+pub fn Metadata.contains(m: Metadata, key: str) -> bool {
+    m.entries.contains_str(key)
+}
+
+pub fn Metadata.set(mut m: Metadata, move key: str, move value: MetadataValue) {
+    m.entries.insert(move key, move value)
+}
+
+pub fn Metadata.set_text(mut m: Metadata, move key: str, move value: str) {
+    m.entries.insert(move key, .Text(move value))
+}
+
+pub fn Metadata.get_view(m: Metadata, key: str) -> Option<view MetadataValue> {
+    m.entries.get_view_str(key)
+}
+
+pub fn Metadata.get_cloned(m: Metadata, key: str) -> Option<MetadataValue> {
+    m.entries.get_cloned_str(key)
+}
+
+pub fn Metadata.remove(mut m: Metadata, key: str) -> Option<MetadataValue> {
+    m.entries.remove(key)
+}
+
+pub fn Metadata.clear(mut m: Metadata) {
+    m.entries.clear()
+}

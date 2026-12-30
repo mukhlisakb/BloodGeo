@@ -1,0 +1,47 @@
+namespace poc_runtime
+
+test "GeoStore mock layer injection requires no real filesystem" {
+    provide { GeoStore.Mock } {
+        let hdr = GeoStore.read_header("virtual://nonexistent.tif")?
+        assert hdr.version == 42 && hdr.little_endian
+    }
+}
+
+test "GeoStore Fs random access and linear ReadMap mmap" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodgeo_poc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sample.tif")?
+        let bytes = poc_core.encode_minimal_tiff_header(16)
+        std.sys.Fs.write(path, bytes)?
+
+        provide { GeoStore.Fs } {
+            let hdr_pread = GeoStore.read_header(path)?
+            assert hdr_pread.version == 42 && hdr_pread.first_ifd_offset == 16
+        }
+
+        let hdr_mmap = read_header_mmap(path)?
+        assert hdr_mmap.version == 42 && hdr_mmap.first_ifd_offset == 16
+    }
+}
+
+test "PoolTasks parallel tile NDVI matches scalar exactly" {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 16384
+        let nir = Vec.with_capacity<f32>(n)
+        let red = Vec.with_capacity<f32>(n)
+        for i in 0..n {
+            nir.push(((i % 100) + 1).to_f32() * 0.01f32)
+            red.push(((i % 50) + 1).to_f32() * 0.005f32)
+        }
+        let out_seq = Vec.filled<f32>(n, 0.0f32)
+        let out_par = Vec.filled<f32>(n, 0.0f32)
+
+        poc_core.ndvi_scalar(nir, red, -9999.0f32, mut out_seq.view_of_mut())
+        ndvi_parallel_tiles(nir, red, -9999.0f32, 1024, mut out_par.view_of_mut())
+
+        for i in 0..n {
+            assert (out_seq[i] - out_par[i]).abs() < 1e-6f32
+        }
+    }
+}

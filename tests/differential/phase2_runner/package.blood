@@ -1,0 +1,12 @@
+Package {
+    name: "phase2_diff_runner"
+    version: "0.1.0"
+    entry: "phase2_diff_runner.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "geo_core" }
+        Dep { name: "geo_numeric" }
+        Dep { name: "geo_raster" }
+        Dep { name: "geo_io", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,122 @@
+namespace phase2_diff_runner
+
+@derive(std.Json)
+pub struct Phase2DiffReport {
+    pub clipped_w: u64
+    pub clipped_h: u64
+    pub clipped_c: f64
+    pub clipped_f: f64
+    pub clipped_pixels: Vec<f64>
+    pub bilinear_pixels: Vec<f64>
+    pub nearest_pixels: Vec<f64>
+    pub par_stats_count: u64
+    pub par_stats_mean: f64
+    pub par_stats_std_pop: f64
+    pub geotiff_deflate_path: str
+    pub asc_path: str
+}
+
+priv fn run_phase2(out_dir: str) -> Phase2DiffReport needs { std.sys.Fs, std.tasks.Tasks } fails { geo_core.GeoError, geo_io.IoError } {
+    let w: u64 = 16
+    let h: u64 = 12
+    let gt = geo_core.AffineTransform.north_up(500000.0, 4000000.0, 10.0, 10.0)?
+    let vals = Vec.with_capacity<f32>(w * h)
+    for r in 0..h {
+        for c in 0..w {
+            if r == 3 && c == 5 {
+                vals.push(-9999.0f32)
+            } else {
+                vals.push((r.to_f64() * 2.5 + c.to_f64() * 1.25 + 10.0).to_f32())
+            }
+        }
+    }
+    let band = geo_raster.RasterBand.from_f32(1, w, h, move vals, .Float(-9999.0))?
+    let raster = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), move band)?
+
+    // 1. Write tiled DEFLATE GeoTIFF & ESRI ASCII Grid for independent Python binary inspection.
+    let tif_path = std.path.join(out_dir, "phase2_deflate_tiled.tif")
+    let asc_path = std.path.join(out_dir, "phase2_grid.asc")
+    let opts = geo_io.GeoTiffWriteOptions {
+        compression: .Deflate
+        tiled: true
+        tile_width: 8
+        tile_height: 8
+        rows_per_strip: 8
+        horizontal_predictor: false
+    }
+    geo_io.write_geotiff(tif_path, raster, opts)?
+    geo_io.write_ascii_grid(asc_path, raster)?
+
+    // 2. Re-open via linear mmap RasterDataset and read full raster back.
+    let lim = geo_core.ParseLimits.default()
+    let ds = geo_io.RasterDataset.open(tif_path, lim)?
+    defer geo_io.RasterDataset.close_quiet(move ds)
+    let loaded = ds.read_window(geo_core.RasterWindow.new(0, 0, w, h)?)?
+
+    // 3. Clip to world BBox [500020, 3999920] x [500080, 3999980] -> cols [2..8), rows [2..8)
+    let bbox = geo_core.BBox.new(500020.0, 3999920.0, 500080.0, 3999980.0)?
+    let clipped = geo_raster.clip_to_bbox(loaded, bbox)?
+    let clipped_pixels = Vec.with_capacity<f64>(clipped.width * clipped.height)
+    for r in 0..clipped.height {
+        for c in 0..clipped.width {
+            clipped_pixels.push(clipped.bands[0].get_f64(r, c)?)
+        }
+    }
+
+    // 4. Nearest & Bilinear 2x downsampling (8x6)
+    let dst_gt = geo_core.AffineTransform.north_up(500000.0, 4000000.0, 20.0, 20.0)?
+    let cfg = geo_core.ExecConfig { tile_width: 4, tile_height: 4, ..geo_core.ExecConfig.default() }
+    let bi = geo_raster.resample_band_par(loaded.bands[0], gt, 8, 6, dst_gt, .Bilinear, .Float(-9999.0), cfg)?
+    let nn = geo_raster.resample_band(loaded.bands[0], gt, 8, 6, dst_gt, .Nearest, .Float(-9999.0))?
+    let bilinear_pixels = Vec.with_capacity<f64>(48)
+    let nearest_pixels = Vec.with_capacity<f64>(48)
+    for i in 0..48 {
+        bilinear_pixels.push(bi.data.get_f64(i)?)
+        nearest_pixels.push(nn.data.get_f64(i)?)
+    }
+
+    // 5. Parallel tile statistics via PoolTasks
+    let .Some(st) = geo_raster.band_stats_par(loaded.bands[0], cfg)? else { fail .EmptyGeometry }
+
+    Phase2DiffReport {
+        clipped_w: clipped.width
+        clipped_h: clipped.height
+        clipped_c: clipped.transform.c
+        clipped_f: clipped.transform.f
+        clipped_pixels
+        bilinear_pixels
+        nearest_pixels
+        par_stats_count: st.count
+        par_stats_mean: st.mean
+        par_stats_std_pop: st.std_pop
+        geotiff_deflate_path: tif_path
+        asc_path
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let out_dir = if args.len() > 0 { args[0] } else { "/tmp" }
+        try {
+            let rep = run_phase2(out_dir)?
+            let json = std.json.encode(rep)
+            std.sys.Stdio.write_out("$json\n")?
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("phase2_diff_runner sys error: $kind")
+                1
+            }
+            geo_io.IoError.Geo(g) => {
+                std.sys.Stdio.eprintln("phase2_diff_runner io geo error: $g")
+                1
+            }
+            e => {
+                std.sys.Stdio.eprintln("phase2_diff_runner error")
+                let _ = e
+                1
+            }
+        }
+    }
+}

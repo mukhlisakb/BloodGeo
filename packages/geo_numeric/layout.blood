@@ -1,0 +1,200 @@
+namespace geo_numeric
+
+/// Strided N-dimensional memory layout descriptor supporting zero-copy slicing,
+/// axis reversal (negative strides), transposes, and broadcasting.
+@derive(Eq, Show)
+pub struct NdLayout {
+    pub shape: Vec<u64>
+    pub strides: Vec<i64>
+    pub offset: u64
+    pub backing_len: u64
+}
+
+/// Builds a row-major (C-contiguous) layout for `shape`.
+pub fn NdLayout.c_contiguous(shape: [u64]) -> NdLayout fails { geo_core.GeoError } {
+    let rank = shape.len()
+    if rank == 0 {
+        fail .InvalidDimensions
+    }
+    let total: u64 = 1
+    for i in 0..rank {
+        if shape[i] == 0 {
+            fail .InvalidDimensions
+        }
+        total = checked_mul_u64(total, shape[i])?
+    }
+    if total > std.i64.MAX.to_u64() {
+        fail .NumericOverflow
+    }
+    let strides = Vec.filled<i64>(rank, 1)
+    let running: u64 = 1
+    loop (k: u64 = rank) {
+        if k == 0 { break }
+        let idx = k - 1
+        strides[idx] = running.to_i64()
+        running = checked_mul_u64(running, shape[idx])?
+        continue(idx)
+    }
+    NdLayout {
+        shape: shape.to_vec()
+        strides
+        offset: 0
+        backing_len: total
+    }
+}
+
+pub fn NdLayout.rank(l: NdLayout) -> u64 {
+    l.shape.len()
+}
+
+pub fn NdLayout.len(l: NdLayout) -> u64 fails { geo_core.GeoError } {
+    let total: u64 = 1
+    for i in 0..l.shape.len() {
+        total = checked_mul_u64(total, l.shape[i])?
+    }
+    total
+}
+
+/// Returns true iff elements are packed densely in standard row-major order.
+pub fn NdLayout.is_c_contiguous(l: NdLayout) -> bool {
+    let rank = l.shape.len()
+    if rank == 0 { return false }
+    let expected: i64 = 1
+    loop (k: u64 = rank) {
+        if k == 0 { break true }
+        let idx = k - 1
+        if l.shape[idx] > 1 && l.strides[idx] != expected {
+            break false
+        }
+        let .Ok(next) = try checked_mul_i64(expected, l.shape[idx].to_i64()) else { return false }
+        expected = next
+        continue(idx)
+    }
+}
+
+/// Computes the checked flat buffer index for `indices`.
+pub fn NdLayout.linear_index(l: NdLayout, indices: [u64]) -> u64 fails { geo_core.GeoError } {
+    if indices.len() != l.shape.len() {
+        fail .InvalidDimensions
+    }
+    if l.offset > std.i64.MAX.to_u64() {
+        fail .NumericOverflow
+    }
+    let pos: i64 = l.offset.to_i64()
+    for i in 0..indices.len() {
+        let idx = indices[i]
+        if idx >= l.shape[i] {
+            fail .OutOfBounds
+        }
+        if idx > std.i64.MAX.to_u64() {
+            fail .NumericOverflow
+        }
+        let delta = checked_mul_i64(idx.to_i64(), l.strides[i])?
+        pos = checked_add_i64(pos, delta)?
+    }
+    if pos < 0 || pos.to_u64() >= l.backing_len {
+        fail .OutOfBounds
+    }
+    pos.to_u64()
+}
+
+/// Zero-copy strided slice along `axis` over `[start, end)` with positive `step`.
+pub fn NdLayout.slice_axis(l: NdLayout, axis: u64, start: u64, end: u64, step: u64) -> NdLayout fails { geo_core.GeoError } {
+    if axis >= l.shape.len() || step == 0 {
+        fail .InvalidArgument
+    }
+    let dim = l.shape[axis]
+    if start >= end || end > dim {
+        fail .OutOfBounds
+    }
+    let span = end - start
+    let new_dim = (span - 1) / step + 1
+    if start > std.i64.MAX.to_u64() || step > std.i64.MAX.to_u64() || l.offset > std.i64.MAX.to_u64() {
+        fail .NumericOverflow
+    }
+    let delta = checked_mul_i64(start.to_i64(), l.strides[axis])?
+    let new_off_i = checked_add_i64(l.offset.to_i64(), delta)?
+    if new_off_i < 0 || new_off_i.to_u64() >= l.backing_len {
+        fail .OutOfBounds
+    }
+    let new_shape = l.shape.clone()
+    let new_strides = l.strides.clone()
+    new_shape[axis] = new_dim
+    new_strides[axis] = checked_mul_i64(l.strides[axis], step.to_i64())?
+    NdLayout {
+        shape: new_shape
+        strides: new_strides
+        offset: new_off_i.to_u64()
+        backing_len: l.backing_len
+    }
+}
+
+/// Zero-copy reversal along `axis` using a negated stride.
+pub fn NdLayout.flip_axis(l: NdLayout, axis: u64) -> NdLayout fails { geo_core.GeoError } {
+    if axis >= l.shape.len() {
+        fail .InvalidArgument
+    }
+    let dim = l.shape[axis]
+    if dim <= 1 {
+        return l.clone()
+    }
+    let last_idx = dim - 1
+    if last_idx > std.i64.MAX.to_u64() || l.offset > std.i64.MAX.to_u64() {
+        fail .NumericOverflow
+    }
+    let delta = checked_mul_i64(last_idx.to_i64(), l.strides[axis])?
+    let new_off_i = checked_add_i64(l.offset.to_i64(), delta)?
+    if new_off_i < 0 || new_off_i.to_u64() >= l.backing_len {
+        fail .OutOfBounds
+    }
+    let new_strides = l.strides.clone()
+    let neg_s = try { std.i64.checked_neg(l.strides[axis])? } catch { std.Overflow => fail .NumericOverflow }
+    new_strides[axis] = neg_s
+    NdLayout {
+        shape: l.shape.clone()
+        strides: new_strides
+        offset: new_off_i.to_u64()
+        backing_len: l.backing_len
+    }
+}
+
+/// Zero-copy 2D transpose swapping axis 0 and axis 1.
+pub fn NdLayout.transpose_2d(l: NdLayout) -> NdLayout fails { geo_core.GeoError } {
+    if l.shape.len() != 2 {
+        fail .InvalidDimensions
+    }
+    NdLayout {
+        shape: [l.shape[1], l.shape[0]]
+        strides: [l.strides[1], l.strides[0]]
+        offset: l.offset
+        backing_len: l.backing_len
+    }
+}
+
+/// NumPy-compatible trailing-dimension broadcasting shape resolution.
+pub fn broadcast_shapes(a: [u64], b: [u64]) -> Vec<u64> fails { geo_core.GeoError } {
+    let ra = a.len()
+    let rb = b.len()
+    if ra == 0 || rb == 0 {
+        fail .InvalidDimensions
+    }
+    let rank = std.num.max(ra, rb)
+    let out = Vec.filled<u64>(rank, 1)
+    for k in 0..rank {
+        let da = if k < ra { a[ra - 1 - k] } else { 1 }
+        let db = if k < rb { b[rb - 1 - k] } else { 1 }
+        if da == 0 || db == 0 {
+            fail .InvalidDimensions
+        }
+        if da == db {
+            out[rank - 1 - k] = da
+        } else if da == 1 {
+            out[rank - 1 - k] = db
+        } else if db == 1 {
+            out[rank - 1 - k] = da
+        } else {
+            fail .GridMismatch
+        }
+    }
+    out
+}

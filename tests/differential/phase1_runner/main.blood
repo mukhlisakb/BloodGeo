@@ -1,0 +1,148 @@
+namespace phase1_diff_runner
+
+@derive(std.Json)
+pub struct DiffReport {
+    pub f64_count: u64
+    pub f64_nodata_count: u64
+    pub f64_min: f64
+    pub f64_max: f64
+    pub f64_sum: f64
+    pub f64_mean: f64
+    pub f64_var_pop: f64
+    pub f64_var_sample: f64
+    pub f64_std_pop: f64
+    pub f64_std_sample: f64
+    pub f64_p0: f64
+    pub f64_p10: f64
+    pub f64_p25: f64
+    pub f64_p50: f64
+    pub f64_p75: f64
+    pub f64_p90: f64
+    pub f64_p100: f64
+    pub hist_counts: Vec<u64>
+    pub hist_underflow: u64
+    pub hist_overflow: u64
+    pub ndvi_out: Vec<f64>
+    pub matmul_out: Vec<f64>
+    pub conv_out: Vec<f64>
+    pub bcast_row_out: Vec<f64>
+    pub bcast_col_out: Vec<f64>
+}
+
+priv fn build_report() -> DiffReport fails { geo_core.GeoError } {
+    // Deterministic 500-sample f64 dataset with NaN, Inf, and -9999.0 NoData mixed in.
+    let vals = Vec.with_capacity<f64>(500)
+    for i in 0..500 {
+        if i % 37 == 0 {
+            vals.push(-9999.0)
+        } else if i % 53 == 0 {
+            vals.push(std.f64.NAN)
+        } else if i % 97 == 0 {
+            vals.push(std.f64.INFINITY)
+        } else {
+            let x = std.f64.sin(i.to_f64() * 0.13) * 100.0 + (i % 19).to_f64() * 1.25 - 12.5
+            vals.push(x)
+        }
+    }
+    let nd = geo_core.NoData.Float(-9999.0)
+    let .Some(st) = geo_numeric.stats_f64(vals, nd) else { fail .EmptyGeometry }
+    let .Some(p0) = geo_numeric.percentile_f64(vals, 0.0, nd)? else { fail .EmptyGeometry }
+    let .Some(p10) = geo_numeric.percentile_f64(vals, 10.0, nd)? else { fail .EmptyGeometry }
+    let .Some(p25) = geo_numeric.percentile_f64(vals, 25.0, nd)? else { fail .EmptyGeometry }
+    let .Some(p50) = geo_numeric.percentile_f64(vals, 50.0, nd)? else { fail .EmptyGeometry }
+    let .Some(p75) = geo_numeric.percentile_f64(vals, 75.0, nd)? else { fail .EmptyGeometry }
+    let .Some(p90) = geo_numeric.percentile_f64(vals, 90.0, nd)? else { fail .EmptyGeometry }
+    let .Some(p100) = geo_numeric.percentile_f64(vals, 100.0, nd)? else { fail .EmptyGeometry }
+    let hist = geo_numeric.histogram_f64(vals, 10, -100.0, 100.0, nd)?
+
+    // Normalized difference (NDVI) test vector
+    let nir: Vec<f32> = [0.85f32, 0.42f32, 0.0f32, -9999.0f32, 0.71f32, std.f32.NAN, 0.33f32, 0.91f32]
+    let red: Vec<f32> = [0.15f32, 0.42f32, 0.0f32, 0.25f32, 0.19f32, 0.11f32, -9999.0f32, 0.09f32]
+    let ndvi_f32 = Vec.filled<f32>(nir.len(), 0.0f32)
+    geo_numeric.normalized_diff_f32_into(nir, red, nd, nd, -9999.0f32, 1e-12f32, mut ndvi_f32.view_of_mut())?
+    let ndvi_out = Vec.with_capacity<f64>(ndvi_f32.len())
+    for i in 0..ndvi_f32.len() { ndvi_out.push(ndvi_f32[i].to_f64()) }
+
+    // 3x4 * 4x2 Matmul
+    let ma = geo_numeric.Array2D.from_vec<f64>(3, 4, [
+        1.5, -2.0, 3.25, 0.5,
+        -4.0, 5.5, 0.0, 2.0,
+        7.0, -1.25, 2.5, -3.5,
+    ])?
+    let mb = geo_numeric.Array2D.from_vec<f64>(4, 2, [
+        2.0, -1.0,
+        0.5, 3.5,
+        -2.5, 4.0,
+        1.25, -0.75,
+    ])?
+    let mc = geo_numeric.matmul_f64(ma, mb)?
+    let matmul_out = mc.data_view().to_vec()
+
+    // 4x4 3x3 Convolution (edge-clamped Sobel-like weighted kernel)
+    let img = geo_numeric.Array2D.from_vec<f32>(4, 4, [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32,
+        5.0f32, 6.0f32, 7.0f32, 8.0f32,
+        2.0f32, 4.0f32, 6.0f32, 8.0f32,
+        9.0f32, 7.0f32, 5.0f32, 3.0f32,
+    ])?
+    let kernel: [f32; 9] = [
+        0.05f32, 0.10f32, 0.05f32,
+        0.10f32, 0.40f32, 0.10f32,
+        0.05f32, 0.10f32, 0.05f32,
+    ]
+    let conv = geo_numeric.convolve_3x3_f32(img, kernel, nd, .Clamp)?
+    let conv_view = conv.data_view()
+    let conv_out = Vec.with_capacity<f64>(conv_view.len())
+    for i in 0..conv_view.len() { conv_out.push(conv_view[i].to_f64()) }
+
+    // Row and column broadcasts
+    let base2d = geo_numeric.Array2D.from_vec<f64>(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let br = geo_numeric.add_row_broadcast_f64(base2d, [10.0, 20.0, 30.0])?
+    let bc = geo_numeric.add_col_broadcast_f64(base2d, [100.0, 200.0])?
+
+    DiffReport {
+        f64_count: st.count
+        f64_nodata_count: st.nodata_count
+        f64_min: st.min
+        f64_max: st.max
+        f64_sum: st.sum
+        f64_mean: st.mean
+        f64_var_pop: st.variance_pop
+        f64_var_sample: st.variance_sample
+        f64_std_pop: st.std_pop
+        f64_std_sample: st.std_sample
+        f64_p0: p0
+        f64_p10: p10
+        f64_p25: p25
+        f64_p50: p50
+        f64_p75: p75
+        f64_p90: p90
+        f64_p100: p100
+        hist_counts: hist.counts
+        hist_underflow: hist.underflow
+        hist_overflow: hist.overflow
+        ndvi_out
+        matmul_out
+        conv_out
+        bcast_row_out: br.data_view().to_vec()
+        bcast_col_out: bc.data_view().to_vec()
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let rep = build_report()?
+        let json = std.json.encode(rep)
+        std.sys.Stdio.write_out("$json\n")?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("phase1_diff_runner io error: $kind")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("phase1_diff_runner geo error: $e")
+            1
+        }
+    }
+}

@@ -1,0 +1,461 @@
+namespace geo_io
+
+/// Supported native TIFF compression schemes.
+@derive(Copy, Eq, Show)
+pub enum TiffCompression {
+    None
+    Lzw
+    Deflate
+    PackBits
+    Zstd
+}
+
+pub fn TiffCompression.to_tag(c: TiffCompression) -> u16 {
+    match c {
+        .None => 1
+        .Lzw => 5
+        .Deflate => 8
+        .PackBits => 32773
+        .Zstd => 50000
+    }
+}
+
+pub fn TiffCompression.from_tag(tag: u16) -> TiffCompression fails { IoError } {
+    match tag {
+        1 => .None
+        5 => .Lzw
+        8 | 32946 => .Deflate
+        32773 => .PackBits
+        50000 => .Zstd
+        _ => fail .UnsupportedCompression
+    }
+}
+
+/// PackBits (TIFF 32773) encoder.
+pub fn packbits_encode(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n + n / 128 + 2)
+    let i: u64 = 0
+    while i < n {
+        // Check for a run of >= 3 identical bytes.
+        let run: u64 = 1
+        while i + run < n && run < 128 && src[i + run] == src[i] {
+            run += 1
+        }
+        if run >= 3 {
+            let hdr: u8 = (257 - run).to_u8()
+            out.push_byte(hdr)
+            out.push_byte(src[i])
+            i += run
+        } else {
+            // Collect literal run up to 128 bytes, stopping before a 3+ repeat run.
+            let lit_start = i
+            let lit_len: u64 = 0
+            while i < n && lit_len < 128 {
+                if i + 2 < n && src[i] == src[i + 1] && src[i] == src[i + 2] {
+                    break
+                }
+                i += 1
+                lit_len += 1
+            }
+            if lit_len == 0 {
+                // Edge case: i+2 < n matched right away (cannot happen since run < 3), guard safely.
+                out.push_byte(0)
+                out.push_byte(src[i])
+                i += 1
+            } else {
+                out.push_byte((lit_len - 1).to_u8())
+                out.push_bytes(src[lit_start..(lit_start + lit_len)])
+            }
+        }
+    }
+    out.into_vec()
+}
+
+/// Bounded PackBits (TIFF 32773) decoder enforcing strict `max_out` decompression-bomb cap.
+pub fn packbits_decode(src: [u8], max_out: u64) -> Vec<u8> fails { IoError } {
+    let out = Vec.with_capacity<u8>(std.num.min(max_out, src.len() * 2 + 16))
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let ctrl = src[i].to_i8()
+        i += 1
+        if ctrl >= 0 {
+            let count = (ctrl.to_i64() + 1).to_u64()
+            if i + count > n {
+                fail .UnexpectedEof
+            }
+            if out.len() + count > max_out {
+                fail .LimitExceeded
+            }
+            for k in 0..count {
+                out.push(src[i + k])
+            }
+            i += count
+        } else if ctrl != -128 {
+            let count = (1 - ctrl.to_i64()).to_u64()
+            if i >= n {
+                fail .UnexpectedEof
+            }
+            if out.len() + count > max_out {
+                fail .LimitExceeded
+            }
+            let val = src[i]
+            i += 1
+            for _k in 0..count {
+                out.push(val)
+            }
+        }
+        // ctrl == -128 (0x80) is explicitly a PackBits no-op.
+    }
+    out
+}
+
+/// RFC 1950 zlib-framed DEFLATE (TIFF 8 / 32946) encoder & bounded decoder.
+pub fn zlib_encode(src: [u8]) -> Vec<u8> {
+    std.compress.deflate.deflate_zlib(src)
+}
+
+pub fn zlib_decode(src: [u8], max_out: u64) -> Vec<u8> fails { IoError } {
+    let opts = std.compress.deflate.Options {
+        max_out
+        size_hint: std.num.min(max_out, 65536)
+    }
+    try { std.compress.deflate.inflate_zlib(src, opts)? } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail .LimitExceeded
+        _ => fail .DecompressionFailed
+    }
+}
+
+/// Zstd (TIFF 50000) encoder & bounded decoder.
+pub fn zstd_encode(src: [u8]) -> Vec<u8> {
+    std.compress.zstd.compress(src)
+}
+
+pub fn zstd_decode(src: [u8], max_out: u64) -> Vec<u8> fails { IoError } {
+    try { std.compress.zstd.decompress(src, max_out)? } catch {
+        _ => fail .DecompressionFailed
+    }
+}
+
+// ============================================================================
+// TIFF LZW (Compression = 5): MSB-first, 9..12-bit, Clear=256, EOI=257, early-change
+// ============================================================================
+
+const LZW_CLEAR: u16 = 256
+const LZW_EOI: u16 = 257
+const LZW_FIRST_CODE: u16 = 258
+const LZW_MAX_CODES: u64 = 4096
+
+priv fn lzw_push_bits(mut out: Vec<u8>, mut bit_buf: u64, mut bit_count: u64, code: u16, width: u64) {
+    bit_buf = (bit_buf << width) | code.to_u64()
+    bit_count += width
+    while bit_count >= 8 {
+        bit_count -= 8
+        let byte_val = ((bit_buf >> bit_count) & 0xFF).to_u8()
+        out.push(byte_val)
+    }
+}
+
+/// TIFF 6.0 MSB-first LZW encoder (early-change 9..12-bit, Clear=256, EOI=257).
+pub fn lzw_encode(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len() + 16)
+    let bit_buf: u64 = 0
+    let bit_count: u64 = 0
+
+    // Open-addressed hash table mapping (prefix << 8 | byte) -> code (0 = empty).
+    // Size 8192 (> 2x 4096) keeps probe chains tiny with zero allocations per reset.
+    let ht_size: u64 = 8192
+    let ht_keys = Vec.filled<u32>(ht_size, 0xFFFF_FFFF)
+    let ht_vals = Vec.filled<u16>(ht_size, 0)
+
+    let next_code: u16 = LZW_FIRST_CODE
+    let code_width: u64 = 9
+
+    lzw_push_bits(mut out, mut bit_buf, mut bit_count, LZW_CLEAR, code_width)
+
+    if !src.is_empty() {
+        let prefix: u16 = src[0].to_u16()
+        for i in 1..src.len() {
+            let ch: u8 = src[i]
+            let key: u32 = (prefix.to_u32() << 8) | ch.to_u32()
+            let slot: u64 = (((key.to_u64() * 2654435761) >> 19) & (ht_size - 1))
+            let found: u16 = 0
+            loop (pos: u64 = slot) {
+                let k = ht_keys[pos]
+                if k == key {
+                    found = ht_vals[pos]
+                    break
+                }
+                if k == 0xFFFF_FFFF {
+                    break
+                }
+                continue((pos + 1) & (ht_size - 1))
+            }
+            if found != 0 {
+                prefix = found
+            } else {
+                lzw_push_bits(mut out, mut bit_buf, mut bit_count, prefix, code_width)
+                if next_code < 4094 {
+                    // Insert into hash table.
+                    loop (pos: u64 = slot) {
+                        if ht_keys[pos] == 0xFFFF_FFFF {
+                            ht_keys[pos] = key
+                            ht_vals[pos] = next_code
+                            break
+                        }
+                        continue((pos + 1) & (ht_size - 1))
+                    }
+                    next_code += 1
+                    // Standard TIFF LZW encoder width bumps at 512, 1024, 2048
+                    // (decoder lags by 1 step and bumps "early" at 511, 1023, 2047).
+                    if next_code == 512 {
+                        code_width = 10
+                    } else if next_code == 1024 {
+                        code_width = 11
+                    } else if next_code == 2048 {
+                        code_width = 12
+                    }
+                } else {
+                    // Reset table cleanly before hitting 4095.
+                    lzw_push_bits(mut out, mut bit_buf, mut bit_count, LZW_CLEAR, code_width)
+                    for r in 0..ht_size { ht_keys[r] = 0xFFFF_FFFF }
+                    next_code = LZW_FIRST_CODE
+                    code_width = 9
+                }
+                prefix = ch.to_u16()
+            }
+        }
+        lzw_push_bits(mut out, mut bit_buf, mut bit_count, prefix, code_width)
+    }
+
+    lzw_push_bits(mut out, mut bit_buf, mut bit_count, LZW_EOI, code_width)
+    if bit_count > 0 {
+        let last_byte = ((bit_buf << (8 - bit_count)) & 0xFF).to_u8()
+        out.push(last_byte)
+    }
+    out
+}
+
+/// Bounded TIFF 6.0 MSB-first LZW decoder enforcing strict `max_out` bomb protection.
+pub fn lzw_decode(src: [u8], max_out: u64) -> Vec<u8> fails { IoError } {
+    let out = Vec.with_capacity<u8>(std.num.min(max_out, src.len() * 3 + 32))
+    let prefix = Vec.filled<u16>(LZW_MAX_CODES, 0)
+    let suffix = Vec.filled<u8>(LZW_MAX_CODES, 0)
+    let stack = Vec.with_capacity<u8>(4096)
+
+    for c in 0..256 {
+        suffix[c] = c.to_u8()
+    }
+
+    let byte_pos: u64 = 0
+    let bit_buf: u64 = 0
+    let bit_count: u64 = 0
+
+    let next_code: u16 = LZW_FIRST_CODE
+    let code_width: u64 = 9
+    let prev_code: u16 = LZW_CLEAR
+    let prev_first_byte: u8 = 0
+
+    while true {
+        while bit_count < code_width {
+            if byte_pos >= src.len() {
+                return out
+            }
+            bit_buf = (bit_buf << 8) | src[byte_pos].to_u64()
+            byte_pos += 1
+            bit_count += 8
+        }
+        bit_count -= code_width
+        let mask = (1u64 << code_width) - 1
+        let code = ((bit_buf >> bit_count) & mask).to_u16()
+
+        if code == LZW_EOI {
+            break
+        }
+        if code == LZW_CLEAR {
+            next_code = LZW_FIRST_CODE
+            code_width = 9
+            prev_code = LZW_CLEAR
+            continue
+        }
+
+        stack.clear()
+        let cur: u16 = if code < next_code {
+            code
+        } else if code == next_code && prev_code != LZW_CLEAR {
+            stack.push(prev_first_byte)
+            prev_code
+        } else {
+            fail .DecompressionFailed
+        }
+
+        // Unwind dictionary chain iteratively (bounded by 4096 to guarantee termination).
+        let steps: u64 = 0
+        while cur >= 256 {
+            if steps >= LZW_MAX_CODES {
+                fail .DecompressionFailed
+            }
+            stack.push(suffix[cur.to_u64()])
+            cur = prefix[cur.to_u64()]
+            steps += 1
+        }
+        let first_byte = cur.to_u8()
+        stack.push(first_byte)
+
+        if out.len() + stack.len() > max_out {
+            fail .LimitExceeded
+        }
+        loop (k: u64 = stack.len()) {
+            if k == 0 { break }
+            let idx = k - 1
+            out.push(stack[idx])
+            continue(idx)
+        }
+
+        if prev_code != LZW_CLEAR && next_code < 4095 {
+            prefix[next_code.to_u64()] = prev_code
+            suffix[next_code.to_u64()] = first_byte
+            next_code += 1
+            // TIFF LZW early-change width bumps.
+            if next_code == 511 {
+                code_width = 10
+            } else if next_code == 1023 {
+                code_width = 11
+            } else if next_code == 2047 {
+                code_width = 12
+            }
+        }
+        prev_code = code
+        prev_first_byte = first_byte
+    }
+    out
+}
+
+/// Decompresses a TIFF strip or tile with strict `max_out` limit.
+pub fn decompress_chunk(comp: TiffCompression, src: [u8], max_out: u64) -> Vec<u8> fails { IoError } {
+    match comp {
+        .None => {
+            if src.len() > max_out {
+                fail .LimitExceeded
+            }
+            src.to_vec()
+        }
+        .PackBits => packbits_decode(src, max_out)?
+        .Deflate => zlib_decode(src, max_out)?
+        .Zstd => zstd_decode(src, max_out)?
+        .Lzw => lzw_decode(src, max_out)?
+    }
+}
+
+/// Compresses a TIFF strip or tile.
+pub fn compress_chunk(comp: TiffCompression, src: [u8]) -> Vec<u8> {
+    match comp {
+        .None => src.to_vec()
+        .PackBits => packbits_encode(src)
+        .Deflate => zlib_encode(src)
+        .Zstd => zstd_encode(src)
+        .Lzw => lzw_encode(src)
+    }
+}
+
+/// TIFF Horizontal Differencing Predictor (Tag 317 = 2) forward encoding in-place (little-endian samples).
+@overflow(wrap)
+pub fn predictor_horiz_encode_le(mut buf: [u8], width: u64, height: u64, spp: u64, bps: u64) {
+    let bytes_per_sample = bps / 8
+    let row_bytes = width * spp * bytes_per_sample
+    if row_bytes == 0 || row_bytes * height > buf.len() {
+        return
+    }
+    for r in 0..height {
+        let base = r * row_bytes
+        if bytes_per_sample == 1 {
+            loop (k: u64 = width * spp) {
+                if k <= spp { break }
+                let idx = k - 1
+                buf[base + idx] = buf[base + idx] - buf[base + idx - spp]
+                continue(idx)
+            }
+        } else if bytes_per_sample == 2 {
+            loop (k: u64 = width * spp) {
+                if k <= spp { break }
+                let idx = k - 1
+                let cur_o = base + idx * 2
+                let prv_o = base + (idx - spp) * 2
+                let cur = buf[cur_o].to_u16() | (buf[cur_o + 1].to_u16() << 8)
+                let prv = buf[prv_o].to_u16() | (buf[prv_o + 1].to_u16() << 8)
+                let diff = cur - prv
+                buf[cur_o] = (diff & 0xFF).to_u8()
+                buf[cur_o + 1] = ((diff >> 8) & 0xFF).to_u8()
+                continue(idx)
+            }
+        } else if bytes_per_sample == 4 {
+            loop (k: u64 = width * spp) {
+                if k <= spp { break }
+                let idx = k - 1
+                let cur_o = base + idx * 4
+                let prv_o = base + (idx - spp) * 4
+                let cur = buf[cur_o].to_u32()
+                    | (buf[cur_o + 1].to_u32() << 8)
+                    | (buf[cur_o + 2].to_u32() << 16)
+                    | (buf[cur_o + 3].to_u32() << 24)
+                let prv = buf[prv_o].to_u32()
+                    | (buf[prv_o + 1].to_u32() << 8)
+                    | (buf[prv_o + 2].to_u32() << 16)
+                    | (buf[prv_o + 3].to_u32() << 24)
+                let diff = cur - prv
+                buf[cur_o] = (diff & 0xFF).to_u8()
+                buf[cur_o + 1] = ((diff >> 8) & 0xFF).to_u8()
+                buf[cur_o + 2] = ((diff >> 16) & 0xFF).to_u8()
+                buf[cur_o + 3] = ((diff >> 24) & 0xFF).to_u8()
+                continue(idx)
+            }
+        }
+    }
+}
+
+/// TIFF Horizontal Differencing Predictor (Tag 317 = 2) inverse decoding in-place (little-endian samples).
+@overflow(wrap)
+pub fn predictor_horiz_decode_le(mut buf: [u8], width: u64, height: u64, spp: u64, bps: u64) {
+    let bytes_per_sample = bps / 8
+    let row_bytes = width * spp * bytes_per_sample
+    if row_bytes == 0 || row_bytes * height > buf.len() {
+        return
+    }
+    for r in 0..height {
+        let base = r * row_bytes
+        if bytes_per_sample == 1 {
+            for k in spp..(width * spp) {
+                buf[base + k] = buf[base + k] + buf[base + k - spp]
+            }
+        } else if bytes_per_sample == 2 {
+            for k in spp..(width * spp) {
+                let cur_o = base + k * 2
+                let prv_o = base + (k - spp) * 2
+                let cur = buf[cur_o].to_u16() | (buf[cur_o + 1].to_u16() << 8)
+                let prv = buf[prv_o].to_u16() | (buf[prv_o + 1].to_u16() << 8)
+                let sum = cur + prv
+                buf[cur_o] = (sum & 0xFF).to_u8()
+                buf[cur_o + 1] = ((sum >> 8) & 0xFF).to_u8()
+            }
+        } else if bytes_per_sample == 4 {
+            for k in spp..(width * spp) {
+                let cur_o = base + k * 4
+                let prv_o = base + (k - spp) * 4
+                let cur = buf[cur_o].to_u32()
+                    | (buf[cur_o + 1].to_u32() << 8)
+                    | (buf[cur_o + 2].to_u32() << 16)
+                    | (buf[cur_o + 3].to_u32() << 24)
+                let prv = buf[prv_o].to_u32()
+                    | (buf[prv_o + 1].to_u32() << 8)
+                    | (buf[prv_o + 2].to_u32() << 16)
+                    | (buf[prv_o + 3].to_u32() << 24)
+                let sum = cur + prv
+                buf[cur_o] = (sum & 0xFF).to_u8()
+                buf[cur_o + 1] = ((sum >> 8) & 0xFF).to_u8()
+                buf[cur_o + 2] = ((sum >> 16) & 0xFF).to_u8()
+                buf[cur_o + 3] = ((sum >> 24) & 0xFF).to_u8()
+            }
+        }
+    }
+}

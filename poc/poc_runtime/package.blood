@@ -1,0 +1,9 @@
+Package {
+    name: "poc_runtime"
+    version: "0.0.1"
+    entry: "poc_runtime.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "poc_core" }
+    ]
+}

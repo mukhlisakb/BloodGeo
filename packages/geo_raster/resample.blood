@@ -1,0 +1,191 @@
+namespace geo_raster
+
+/// Resampling kernel selection.
+@derive(Copy, Eq, Show)
+pub enum ResampleMethod {
+    Nearest
+    Bilinear
+}
+
+priv fn sample_nearest(band: RasterBand, src_u: f64, src_v: f64) -> Option<f64> fails { geo_core.GeoError } {
+    // Pixel-center coordinate -> nearest integer pixel index (col, row).
+    let col_f = std.f64.floor(src_u)
+    let row_f = std.f64.floor(src_v)
+    if col_f < 0.0 || row_f < 0.0 {
+        return .None
+    }
+    let col = col_f.to_u64()
+    let row = row_f.to_u64()
+    if col >= band.width || row >= band.height {
+        return .None
+    }
+    band.get_valid_f64(row, col)?
+}
+
+priv fn sample_bilinear(band: RasterBand, src_u: f64, src_v: f64) -> Option<f64> fails { geo_core.GeoError } {
+    // Continuous pixel-center space: pixel (0,0) center is at (0.5, 0.5).
+    if src_u < 0.0 || src_v < 0.0 || src_u > band.width.to_f64() || src_v > band.height.to_f64() {
+        return .None
+    }
+    let cx = src_u - 0.5
+    let cy = src_v - 0.5
+    let c0_i = std.f64.floor(cx).to_i64()
+    let r0_i = std.f64.floor(cy).to_i64()
+    let fx = cx - c0_i.to_f64()
+    let fy = cy - r0_i.to_f64()
+
+    let w_sum: f64 = 0.0
+    let v_sum: f64 = 0.0
+    let max_c = band.width.to_i64() - 1
+    let max_r = band.height.to_i64() - 1
+
+    for dr in 0..2 {
+        let rr_i = std.num.clamp(r0_i + dr.to_i64(), 0, max_r)
+        let wy = if dr == 0 { 1.0 - fy } else { fy }
+        for dc in 0..2 {
+            let cc_i = std.num.clamp(c0_i + dc.to_i64(), 0, max_c)
+            let wx = if dc == 0 { 1.0 - fx } else { fx }
+            let weight = wx * wy
+            if weight > 0.0 {
+                if band.get_valid_f64(rr_i.to_u64(), cc_i.to_u64())? is .Some(val) {
+                    w_sum = w_sum + weight
+                    v_sum = std.f64.fma(val, weight, v_sum)
+                }
+            }
+        }
+    }
+    if w_sum <= 0.0 {
+        .None
+    } else {
+        .Some(v_sum / w_sum)
+    }
+}
+
+priv fn resample_pixel(band: RasterBand, src_inv: geo_core.AffineTransform, dst_gt: geo_core.AffineTransform, col: u64, row: u64, method: ResampleMethod) -> Option<f64> fails { geo_core.GeoError } {
+    let world = dst_gt.pixel_center_to_world(col, row)
+    let src_px = src_inv.pixel_to_world(world.x, world.y)
+    match method {
+        .Nearest => sample_nearest(band, src_px.x, src_px.y)?
+        .Bilinear => sample_bilinear(band, src_px.x, src_px.y)?
+    }
+}
+
+/// Resamples a single `RasterBand` onto a target grid `(dst_width, dst_height, dst_transform)`
+/// returning an `f32` band (with explicit validity mask and NoData propagation).
+pub fn resample_band(
+    band: RasterBand,
+    src_transform: geo_core.AffineTransform,
+    dst_width: u64,
+    dst_height: u64,
+    dst_transform: geo_core.AffineTransform,
+    method: ResampleMethod,
+    out_nodata: geo_core.NoData,
+) -> RasterBand fails { geo_core.GeoError } {
+    if dst_width == 0 || dst_height == 0 {
+        fail .InvalidDimensions
+    }
+    let src_inv = src_transform.invert()?
+    let total = geo_numeric.checked_mul_u64(dst_width, dst_height)?
+    let fill = nodata_fill_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(total)
+    let out_mask = geo_core.ValidityMask.all_valid(total)
+
+    let idx: u64 = 0
+    for r in 0..dst_height {
+        for c in 0..dst_width {
+            if resample_pixel(band, src_inv, dst_transform, c, r, method)? is .Some(v) {
+                out.push(v.to_f32())
+            } else {
+                out_mask.set_valid(idx, false)?
+                out.push(fill)
+            }
+            idx += 1
+        }
+    }
+    let res = RasterBand.from_f32(band.index, dst_width, dst_height, move out, out_nodata)?
+    RasterBand { mask: .Some(out_mask), color_interp: band.color_interp, ..res }
+}
+
+/// Parallel row-chunked resampling via `std.tasks.par_for_chunks_mut`.
+/// Produces bit-identical results to sequential `resample_band`.
+pub fn resample_band_par(
+    band: RasterBand,
+    src_transform: geo_core.AffineTransform,
+    dst_width: u64,
+    dst_height: u64,
+    dst_transform: geo_core.AffineTransform,
+    method: ResampleMethod,
+    out_nodata: geo_core.NoData,
+    cfg: geo_core.ExecConfig,
+) -> RasterBand needs { std.tasks.Tasks } fails { geo_core.GeoError } {
+    if dst_width == 0 || dst_height == 0 {
+        fail .InvalidDimensions
+    }
+    let src_inv = src_transform.invert()?
+    let total = geo_numeric.checked_mul_u64(dst_width, dst_height)?
+    let fill = nodata_fill_f32(out_nodata)
+    let out = Vec.filled<f32>(total, fill)
+    let rows_per_chunk = std.num.max(1u64, cfg.tile_height.to_u64())
+    let chunk_pixels = geo_numeric.checked_mul_u64(rows_per_chunk, dst_width)?
+
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), chunk_pixels) { chunk_idx, mut chunk =>
+        let start_row = chunk_idx * rows_per_chunk
+        let chunk_rows = chunk.len() / dst_width
+        for lr in 0..chunk_rows {
+            let r = start_row + lr
+            let row_off = lr * dst_width
+            for c in 0..dst_width {
+                let .Ok(opt_v) = try resample_pixel(band, src_inv, dst_transform, c, r, method) else {
+                    chunk[row_off + c] = fill
+                    continue
+                }
+                if opt_v is .Some(v) {
+                    chunk[row_off + c] = v.to_f32()
+                } else {
+                    chunk[row_off + c] = fill
+                }
+            }
+        }
+    }
+    // Build validity mask deterministically from output NoData/NaN values.
+    let out_mask = geo_core.ValidityMask.all_valid(total)
+    for i in 0..total {
+        let v = out[i]
+        if !v.is_finite() || out_nodata.matches_f32(v) {
+            out_mask.set_valid(i, false)?
+        }
+    }
+    let res = RasterBand.from_f32(band.index, dst_width, dst_height, move out, out_nodata)?
+    RasterBand { mask: .Some(out_mask), color_interp: band.color_interp, ..res }
+}
+
+/// Resamples an entire multiband `Raster` to `(out_width, out_height)` preserving world extent.
+pub fn resample_raster(r: Raster, out_width: u64, out_height: u64, method: ResampleMethod) -> Raster fails { geo_core.GeoError } {
+    if out_width == 0 || out_height == 0 {
+        fail .InvalidDimensions
+    }
+    let sx = r.width.to_f64() / out_width.to_f64()
+    let sy = r.height.to_f64() / out_height.to_f64()
+    let dst_gt = geo_core.AffineTransform {
+        a: r.transform.a * sx
+        b: r.transform.b * sy
+        c: r.transform.c
+        d: r.transform.d * sx
+        e: r.transform.e * sy
+        f: r.transform.f
+    }
+    let out_bands = Vec.with_capacity<RasterBand>(r.bands.len())
+    for i in 0..r.bands.len() {
+        let b = r.bands[i]
+        let nd = if b.nodata.is_set() { b.nodata } else { geo_core.NoData.Float(std.f64.NAN) }
+        out_bands.push(resample_band(b, r.transform, out_width, out_height, dst_gt, method, nd)?)
+    }
+    Raster {
+        width: out_width
+        height: out_height
+        transform: dst_gt
+        crs: r.crs.clone()
+        bands: out_bands
+        metadata: r.metadata.clone()
+    }
+}

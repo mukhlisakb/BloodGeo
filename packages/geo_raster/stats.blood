@@ -1,0 +1,93 @@
+namespace geo_raster
+
+/// Computes single-pass Welford + Neumaier descriptive statistics across any `RasterBand` dtype.
+pub fn band_stats(band: RasterBand) -> Option<geo_numeric.SummaryStats> fails { geo_core.GeoError } {
+    let acc = geo_numeric.StatsAccumulator.new()
+    let n = band.pixel_count()
+    for i in 0..n {
+        let has_mask_valid = if band.mask is .Some(m) { m.is_valid(i)? } else { true }
+        if !has_mask_valid {
+            acc.push_nodata()
+        } else {
+            let v = band.data.get_f64(i)?
+            if !v.is_finite() || band.nodata.matches_f64(v) {
+                acc.push_nodata()
+            } else {
+                acc.push(v)
+            }
+        }
+    }
+    acc.finalize()
+}
+
+/// Computes tile-parallel deterministic descriptive statistics via `std.tasks.par_map`.
+/// Each tile builds an independent `StatsAccumulator`, then partial accumulators are
+/// merged sequentially in ascending tile index order via Chan's formula, guaranteeing
+/// deterministic results independent of thread scheduling.
+pub fn band_stats_par(band: RasterBand, cfg: geo_core.ExecConfig) -> Option<geo_numeric.SummaryStats> needs { std.tasks.Tasks } fails { geo_core.GeoError } {
+    let grid = geo_core.TileGrid.new(band.width, band.height, cfg.tile_width, cfg.tile_height)?
+    let total_tiles = grid.tile_count()?
+    let windows = Vec.with_capacity<geo_core.RasterWindow>(total_tiles)
+    for ty in 0..grid.tiles_y() {
+        for tx in 0..grid.tiles_x() {
+            windows.push(grid.tile_window(geo_core.TileId { col: tx, row: ty })?)
+        }
+    }
+    let partials = std.tasks.par_map(windows) { win =>
+        let acc = geo_numeric.StatsAccumulator.new()
+        for r in 0..win.height {
+            let row_base = (win.row_off + r) * band.width + win.col_off
+            for c in 0..win.width {
+                let idx = row_base + c
+                let mask_ok = if band.mask is .Some(m) {
+                    match (try m.is_valid(idx)) {
+                        .Ok(v) => v
+                        .Err(_) => false
+                    }
+                } else {
+                    true
+                }
+                if !mask_ok {
+                    acc.push_nodata()
+                } else {
+                    let .Ok(v) = try band.data.get_f64(idx) else { acc.push_nodata(); continue }
+                    if !v.is_finite() || band.nodata.matches_f64(v) {
+                        acc.push_nodata()
+                    } else {
+                        acc.push(v)
+                    }
+                }
+            }
+        }
+        acc
+    }
+    let merged = geo_numeric.StatsAccumulator.new()
+    for i in 0..partials.len() {
+        merged = geo_numeric.StatsAccumulator.merge(merged, partials[i])
+    }
+    merged.finalize()
+}
+
+/// Computes a fixed-bin histogram over valid band pixels.
+pub fn band_histogram(band: RasterBand, bins: u32, min_val: f64, max_val: f64) -> geo_numeric.Histogram fails { geo_core.GeoError } {
+    let n = band.pixel_count()
+    let valid_vals = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        if band.is_valid_at(i)? {
+            valid_vals.push(band.data.get_f64(i)?)
+        }
+    }
+    geo_numeric.histogram_f64(valid_vals, bins, min_val, max_val, .None)?
+}
+
+/// Computes linear-interpolated percentile `q` in `[0.0, 100.0]` over valid band pixels.
+pub fn band_percentile(band: RasterBand, q: f64) -> Option<f64> fails { geo_core.GeoError } {
+    let n = band.pixel_count()
+    let valid_vals = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        if band.is_valid_at(i)? {
+            valid_vals.push(band.data.get_f64(i)?)
+        }
+    }
+    geo_numeric.percentile_f64(valid_vals, q, .None)?
+}

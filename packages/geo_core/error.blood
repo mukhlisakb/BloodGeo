@@ -1,0 +1,38 @@
+namespace geo_core
+
+/// Canonical typed error enum for pure geospatial and numerical operations.
+@derive(Copy, Eq, Show)
+pub enum GeoError {
+    /// Non-finite (NaN/Inf) or domain-invalid coordinate value.
+    InvalidCoordinate
+    /// Bounding box or extent has inverted or non-finite bounds.
+    InvalidExtent
+    /// Affine transform determinant is zero or near-singular.
+    SingularTransform
+    /// Operation requires matching CRS, but inputs differ.
+    CrsMismatch
+    /// Operation requires aligned raster grids (dimensions/transform/CRS).
+    GridMismatch
+    /// Zero, negative, or overflowing array/raster dimensions.
+    InvalidDimensions
+    /// Index, window, or tile coordinate exceeds valid bounds.
+    OutOfBounds
+    /// NoData specification is incompatible with the target DType.
+    InvalidNoData
+    /// Operation cannot proceed on an empty geometry or dataset.
+    EmptyGeometry
+    /// Geometry violates OGC Simple Features topology rules.
+    InvalidTopology
+    /// Checked integer arithmetic or numeric cast overflowed/underflowed.
+    NumericOverflow
+    /// Integer division or modulo by zero.
+    DivisionByZero
+    /// Requested data type is unsupported by this operation.
+    UnsupportedDType
+    /// Operation is unsupported for the given input configuration.
+    UnsupportedOperation
+    /// Input exceeded configured security or memory ParseLimits.
+    LimitExceeded
+    /// Invalid parameter value (e.g., percentile outside [0, 100], 0 bins).
+    InvalidArgument
+}

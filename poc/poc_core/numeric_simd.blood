@@ -1,0 +1,117 @@
+namespace poc_core
+
+/// Validates all 10 required BloodGeo numerical types plus IEEE 754 float semantics.
+@derive(Copy, Eq, Show)
+pub struct NumericTypeSummary {
+    pub u8_max: u8
+    pub i8_min: i8
+    pub u16_max: u16
+    pub i16_min: i16
+    pub u32_max: u32
+    pub i32_min: i32
+    pub u64_max: u64
+    pub i64_min: i64
+    pub f32_val: f32
+    pub f64_val: f64
+}
+
+pub fn numeric_summary() -> NumericTypeSummary {
+    NumericTypeSummary {
+        u8_max: std.u8.MAX
+        i8_min: std.i8.MIN
+        u16_max: std.u16.MAX
+        i16_min: std.i16.MIN
+        u32_max: std.u32.MAX
+        i32_min: std.i32.MIN
+        u64_max: std.u64.MAX
+        i64_min: std.i64.MIN
+        f32_val: 1.5f32
+        f64_val: 2.5f64
+    }
+}
+
+/// Validates @overflow(wrap) vs default checked arithmetic.
+@overflow(wrap)
+pub fn wrapping_hash_step(acc: u64, x: u64) -> u64 {
+    acc * 6364136223846793005 + x + 1
+}
+
+/// Validates @derive(std.SoA) columnar coordinate storage for cache-friendly spatial loops.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct Coord2D {
+    pub x: f64
+    pub y: f64
+}
+
+/// Scalar NDVI into preallocated output slice with NoData / zero-denominator handling.
+pub fn ndvi_scalar(nir: [f32], red: [f32], nodata: f32, mut out: [f32]) requires nir.len() == red.len() && nir.len() == out.len() {
+    for i in 0..nir.len() {
+        let n = nir[i]
+        let r = red[i]
+        if n.is_nan() || r.is_nan() || n == nodata || r == nodata {
+            out[i] = nodata
+        } else {
+            let denom = n + r
+            if denom == 0.0f32 {
+                out[i] = nodata
+            } else {
+                out[i] = (n - r) / denom
+            }
+        }
+    }
+}
+
+/// SIMD f32x4 NDVI kernel for valid contiguous data, falling back to scalar for tail/zero-denom.
+pub fn ndvi_simd_f32x4(nir: [f32], red: [f32], nodata: f32, mut out: [f32]) requires nir.len() == red.len() && nir.len() == out.len() {
+    let n = nir.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let vn = std.simd.f32x4.load_slice(nir, i)
+        let vr = std.simd.f32x4.load_slice(red, i)
+        let num = std.simd.f32x4.sub(vn, vr)
+        let den = std.simd.f32x4.add(vn, vr)
+        let res = std.simd.f32x4.div(num, den)
+        std.simd.f32x4.store_slice(res, mut out, i)
+        // Patch up any NaN / NoData / zero-denominator lanes deterministically.
+        for lane in 0..4 {
+            let idx = i + lane
+            let nv = nir[idx]
+            let rv = red[idx]
+            if nv.is_nan() || rv.is_nan() || nv == nodata || rv == nodata || (nv + rv) == 0.0f32 {
+                out[idx] = nodata
+            }
+        }
+        i += 4
+    }
+    while i < n {
+        let nv = nir[i]
+        let rv = red[i]
+        if nv.is_nan() || rv.is_nan() || nv == nodata || rv == nodata || (nv + rv) == 0.0f32 {
+            out[i] = nodata
+        } else {
+            out[i] = (nv - rv) / (nv + rv)
+        }
+        i += 1
+    }
+}
+
+/// SIMD f64x4 affine dot-product accumulation test.
+pub fn f64x4_fma_sum(a: [f64], b: [f64], scale: f64) -> f64 requires a.len() == b.len() {
+    let n = a.len()
+    let i: u64 = 0
+    let acc = std.simd.f64x4.splat(0.0)
+    let vs = std.simd.f64x4.splat(scale)
+    while i + 4 <= n {
+        let va = std.simd.f64x4.load_slice(a, i)
+        let vb = std.simd.f64x4.load_slice(b, i)
+        let scaled = std.simd.f64x4.mul(va, vs)
+        acc = std.simd.f64x4.fma(scaled, vb, acc)
+        i += 4
+    }
+    let total = std.simd.f64x4.reduce_add(acc)
+    while i < n {
+        total = total + (a[i] * scale) * b[i]
+        i += 1
+    }
+    total
+}

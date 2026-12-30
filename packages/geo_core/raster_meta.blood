@@ -1,0 +1,423 @@
+namespace geo_core
+
+/// All 10 supported BloodGeo numerical sample types.
+@derive(Copy, Eq, Show)
+pub enum DType {
+    UInt8
+    Int8
+    UInt16
+    Int16
+    UInt32
+    Int32
+    UInt64
+    Int64
+    Float32
+    Float64
+}
+
+pub fn DType.byte_width(dt: DType) -> u64 {
+    match dt {
+        .UInt8 | .Int8 => 1
+        .UInt16 | .Int16 => 2
+        .UInt32 | .Int32 | .Float32 => 4
+        .UInt64 | .Int64 | .Float64 => 8
+    }
+}
+
+pub fn DType.is_float(dt: DType) -> bool {
+    dt is .Float32 | .Float64
+}
+
+pub fn DType.is_integer(dt: DType) -> bool {
+    !dt.is_float()
+}
+
+pub fn DType.is_signed(dt: DType) -> bool {
+    dt is .Int8 | .Int16 | .Int32 | .Int64 | .Float32 | .Float64
+}
+
+/// Explicit band NoData sentinel (handles NaN safely via `is_nan()`).
+@derive(Copy, Eq, Show)
+pub enum NoData {
+    None
+    Int(i64)
+    UInt(u64)
+    Float(f64)
+}
+
+pub fn NoData.is_set(nd: NoData) -> bool {
+    !(nd is .None)
+}
+
+pub fn NoData.matches_f64(nd: NoData, val: f64) -> bool {
+    match nd {
+        .None => false
+        .Float(nv) => if nv.is_nan() { val.is_nan() } else { val == nv }
+        .Int(nv) => val == nv.to_f64()
+        .UInt(nv) => val == nv.to_f64()
+    }
+}
+
+pub fn NoData.matches_f32(nd: NoData, val: f32) -> bool {
+    match nd {
+        .None => false
+        .Float(nv) => if nv.is_nan() { val.is_nan() } else { val == nv.to_f32() }
+        .Int(nv) => val == nv.to_f32()
+        .UInt(nv) => val == nv.to_f32()
+    }
+}
+
+pub fn NoData.matches_i64(nd: NoData, val: i64) -> bool {
+    match nd {
+        .Int(nv) => val == nv
+        .UInt(nv) => val >= 0 && val.to_u64() == nv
+        .Float(nv) => !nv.is_nan() && nv.is_finite() && val.to_f64() == nv
+        .None => false
+    }
+}
+
+pub fn NoData.matches_u64(nd: NoData, val: u64) -> bool {
+    match nd {
+        .UInt(nv) => val == nv
+        .Int(nv) => nv >= 0 && val == nv.to_u64()
+        .Float(nv) => !nv.is_nan() && nv.is_finite() && val.to_f64() == nv
+        .None => false
+    }
+}
+
+/// Band color and spectral interpretation metadata.
+@derive(Copy, Eq, Show)
+pub enum ColorInterp {
+    Undefined
+    Gray
+    Palette
+    Red
+    Green
+    Blue
+    Alpha
+    RedEdge
+    Nir
+    Swir1
+    Swir2
+    Thermal
+    Pan
+}
+
+/// Checked pixel-space rectangular window inside a raster (`[col_off, col_off + width)` x `[row_off, row_off + height)`).
+@derive(Copy, Eq, Show)
+pub struct RasterWindow {
+    pub col_off: u64
+    pub row_off: u64
+    pub width: u64
+    pub height: u64
+}
+
+pub fn RasterWindow.new(col_off: u64, row_off: u64, width: u64, height: u64) -> RasterWindow fails { GeoError } {
+    if width == 0 || height == 0 {
+        fail .InvalidDimensions
+    }
+    let _ = try { std.u64.checked_add(col_off, width)? } catch { std.Overflow => fail .NumericOverflow }
+    let _ = try { std.u64.checked_add(row_off, height)? } catch { std.Overflow => fail .NumericOverflow }
+    RasterWindow { col_off, row_off, width, height }
+}
+
+pub fn RasterWindow.col_end(w: RasterWindow) -> u64 fails { GeoError } {
+    try { std.u64.checked_add(w.col_off, w.width)? } catch { std.Overflow => fail .NumericOverflow }
+}
+
+pub fn RasterWindow.row_end(w: RasterWindow) -> u64 fails { GeoError } {
+    try { std.u64.checked_add(w.row_off, w.height)? } catch { std.Overflow => fail .NumericOverflow }
+}
+
+pub fn RasterWindow.pixel_count(w: RasterWindow) -> u64 fails { GeoError } {
+    try { std.u64.checked_mul(w.width, w.height)? } catch { std.Overflow => fail .NumericOverflow }
+}
+
+pub fn RasterWindow.validate_for(w: RasterWindow, raster_width: u64, raster_height: u64) -> () fails { GeoError } {
+    let ce = w.col_end()?
+    let re = w.row_end()?
+    if ce > raster_width || re > raster_height {
+        fail .OutOfBounds
+    }
+}
+
+pub fn RasterWindow.intersection(a: RasterWindow, b: RasterWindow) -> Option<RasterWindow> fails { GeoError } {
+    let a_ce = a.col_end()?
+    let b_ce = b.col_end()?
+    let a_re = a.row_end()?
+    let b_re = b.row_end()?
+    let c0 = std.num.max(a.col_off, b.col_off)
+    let r0 = std.num.max(a.row_off, b.row_off)
+    let c1 = std.num.min(a_ce, b_ce)
+    let r1 = std.num.min(a_re, b_re)
+    if c0 < c1 && r0 < r1 {
+        .Some(RasterWindow { col_off: c0, row_off: r0, width: c1 - c0, height: r1 - r0 })
+    } else {
+        .None
+    }
+}
+
+/// 2D tile coordinate within a `TileGrid`.
+@derive(Copy, Eq, Show)
+pub struct TileId {
+    pub col: u64
+    pub row: u64
+}
+
+/// Deterministic rectangular tile partition of a raster with edge clamping and halo support.
+@derive(Copy, Eq, Show)
+pub struct TileGrid {
+    pub raster_width: u64
+    pub raster_height: u64
+    pub tile_width: u32
+    pub tile_height: u32
+}
+
+pub fn TileGrid.new(raster_width: u64, raster_height: u64, tile_width: u32, tile_height: u32) -> TileGrid fails { GeoError } {
+    if raster_width == 0 || raster_height == 0 || tile_width == 0 || tile_height == 0 {
+        fail .InvalidDimensions
+    }
+    TileGrid { raster_width, raster_height, tile_width, tile_height }
+}
+
+pub fn TileGrid.tiles_x(g: TileGrid) -> u64 {
+    let tw = g.tile_width.to_u64()
+    (g.raster_width - 1) / tw + 1
+}
+
+pub fn TileGrid.tiles_y(g: TileGrid) -> u64 {
+    let th = g.tile_height.to_u64()
+    (g.raster_height - 1) / th + 1
+}
+
+pub fn TileGrid.tile_count(g: TileGrid) -> u64 fails { GeoError } {
+    try { std.u64.checked_mul(g.tiles_x(), g.tiles_y())? } catch { std.Overflow => fail .NumericOverflow }
+}
+
+/// Returns the clamped pixel window for `id` (edge tiles shrink cleanly to raster bounds).
+pub fn TileGrid.tile_window(g: TileGrid, id: TileId) -> RasterWindow fails { GeoError } {
+    if id.col >= g.tiles_x() || id.row >= g.tiles_y() {
+        fail .OutOfBounds
+    }
+    let tw = g.tile_width.to_u64()
+    let th = g.tile_height.to_u64()
+    let col_off = try { std.u64.checked_mul(id.col, tw)? } catch { std.Overflow => fail .NumericOverflow }
+    let row_off = try { std.u64.checked_mul(id.row, th)? } catch { std.Overflow => fail .NumericOverflow }
+    let rem_w = g.raster_width - col_off
+    let rem_h = g.raster_height - row_off
+    let width = std.num.min(tw, rem_w)
+    let height = std.num.min(th, rem_h)
+    RasterWindow { col_off, row_off, width, height }
+}
+
+/// Returns the clamped neighborhood halo window around `id` expanded by `halo` pixels on each side.
+pub fn TileGrid.tile_halo_window(g: TileGrid, id: TileId, halo: u32) -> RasterWindow fails { GeoError } {
+    let base = g.tile_window(id)?
+    let h = halo.to_u64()
+    let c0 = if base.col_off > h { base.col_off - h } else { 0 }
+    let r0 = if base.row_off > h { base.row_off - h } else { 0 }
+    let base_ce = base.col_end()?
+    let base_re = base.row_end()?
+    let c1_raw = try { std.u64.checked_add(base_ce, h)? } catch { std.Overflow => g.raster_width }
+    let r1_raw = try { std.u64.checked_add(base_re, h)? } catch { std.Overflow => g.raster_height }
+    let c1 = std.num.min(c1_raw, g.raster_width)
+    let r1 = std.num.min(r1_raw, g.raster_height)
+    RasterWindow { col_off: c0, row_off: r0, width: c1 - c0, height: r1 - r0 }
+}
+
+/// Packed 1-bit validity mask (1 = valid pixel, 0 = masked/NoData).
+/// Trailing bits past `bit_len` in the final word are strictly maintained as 0.
+@derive(Eq, Show)
+pub struct ValidityMask {
+    priv bit_len: u64
+    priv words: Vec<u64>
+}
+
+priv fn mask_word_count(bit_len: u64) -> u64 {
+    if bit_len == 0 { 0 } else { (bit_len - 1) / 64 + 1 }
+}
+
+priv fn mask_tail_bits(bit_len: u64) -> u64 {
+    let rem = bit_len % 64
+    if rem == 0 { std.u64.MAX } else { (1u64 << rem) - 1 }
+}
+
+pub fn ValidityMask.all_valid(bit_len: u64) -> ValidityMask {
+    let nw = mask_word_count(bit_len)
+    let words = Vec.filled<u64>(nw, std.u64.MAX)
+    if nw > 0 {
+        words[nw - 1] = mask_tail_bits(bit_len)
+    }
+    ValidityMask { bit_len, words }
+}
+
+pub fn ValidityMask.all_invalid(bit_len: u64) -> ValidityMask {
+    let nw = mask_word_count(bit_len)
+    let words = Vec.filled<u64>(nw, 0)
+    ValidityMask { bit_len, words }
+}
+
+pub fn ValidityMask.len(m: ValidityMask) -> u64 {
+    m.bit_len
+}
+
+pub fn ValidityMask.is_valid(m: ValidityMask, idx: u64) -> bool fails { GeoError } {
+    if idx >= m.bit_len {
+        fail .OutOfBounds
+    }
+    let word = m.words[idx / 64]
+    let bit = idx % 64
+    ((word >> bit) & 1u64) == 1u64
+}
+
+pub fn ValidityMask.set_valid(mut m: ValidityMask, idx: u64, valid: bool) -> () fails { GeoError } {
+    if idx >= m.bit_len {
+        fail .OutOfBounds
+    }
+    let wi = idx / 64
+    let bit = 1u64 << (idx % 64)
+    if valid {
+        m.words[wi] = m.words[wi] | bit
+    } else {
+        m.words[wi] = m.words[wi] & (~bit)
+    }
+}
+
+pub fn ValidityMask.count_valid(m: ValidityMask) -> u64 {
+    let total: u64 = 0
+    for i in 0..m.words.len() {
+        total += std.u64.popcount(m.words[i])
+    }
+    total
+}
+
+pub fn ValidityMask.and_masks(a: ValidityMask, b: ValidityMask) -> ValidityMask fails { GeoError } {
+    if a.bit_len != b.bit_len {
+        fail .GridMismatch
+    }
+    let nw = a.words.len()
+    let out = Vec.with_capacity<u64>(nw)
+    for i in 0..nw {
+        out.push(a.words[i] & b.words[i])
+    }
+    ValidityMask { bit_len: a.bit_len, words: out }
+}
+
+pub fn ValidityMask.or_masks(a: ValidityMask, b: ValidityMask) -> ValidityMask fails { GeoError } {
+    if a.bit_len != b.bit_len {
+        fail .GridMismatch
+    }
+    let nw = a.words.len()
+    let out = Vec.with_capacity<u64>(nw)
+    for i in 0..nw {
+        out.push(a.words[i] | b.words[i])
+    }
+    ValidityMask { bit_len: a.bit_len, words: out }
+}
+
+pub fn ValidityMask.invert(m: ValidityMask) -> ValidityMask {
+    let nw = m.words.len()
+    let out = Vec.with_capacity<u64>(nw)
+    for i in 0..nw {
+        out.push(~m.words[i])
+    }
+    if nw > 0 {
+        out[nw - 1] = out[nw - 1] & mask_tail_bits(m.bit_len)
+    }
+    ValidityMask { bit_len: m.bit_len, words: out }
+}
+
+pub fn ValidityMask.words_view(m: ValidityMask) -> [u64] {
+    m.words.view_of()
+}
+
+/// Numerical precision strategy for raster/array pipelines.
+@derive(Copy, Eq, Show)
+pub enum PrecisionPolicy {
+    Native
+    PromoteF64
+}
+
+/// Execution strategy for tiled/parallel pipelines.
+@derive(Copy, Eq, Show)
+pub enum ExecStrategy {
+    Sequential
+    ParallelTiles
+}
+
+/// Explicit processing configuration controlling memory, tiling, workers, and precision.
+@derive(Copy, Eq, Show)
+pub struct ExecConfig {
+    pub memory_budget_bytes: u64
+    pub tile_width: u32
+    pub tile_height: u32
+    pub max_workers: u32
+    pub tile_cache_bytes: u64
+    pub halo_pixels: u32
+    pub precision: PrecisionPolicy
+    pub strategy: ExecStrategy
+}
+
+pub fn ExecConfig.default() -> ExecConfig {
+    ExecConfig {
+        memory_budget_bytes: 256 * 1024 * 1024
+        tile_width: 256
+        tile_height: 256
+        max_workers: 0
+        tile_cache_bytes: 64 * 1024 * 1024
+        halo_pixels: 0
+        precision: .Native
+        strategy: .ParallelTiles
+    }
+}
+
+/// Explicit security and resource ceilings enforced by all BloodGeo file/buffer parsers.
+@derive(Copy, Eq, Show)
+pub struct ParseLimits {
+    pub max_raster_width: u64
+    pub max_raster_height: u64
+    pub max_in_memory_bytes: u64
+    pub max_tile_bytes: u64
+    pub max_ifd_count: u32
+    pub max_ifd_entries: u32
+    pub max_geometry_depth: u32
+    pub max_vertices_per_geometry: u64
+    pub max_properties_per_feature: u64
+}
+
+pub fn ParseLimits.default() -> ParseLimits {
+    ParseLimits {
+        max_raster_width: 1_000_000
+        max_raster_height: 1_000_000
+        max_in_memory_bytes: 512 * 1024 * 1024
+        max_tile_bytes: 64 * 1024 * 1024
+        max_ifd_count: 256
+        max_ifd_entries: 4_096
+        max_geometry_depth: 32
+        max_vertices_per_geometry: 10_000_000
+        max_properties_per_feature: 10_000
+    }
+}
+
+/// Capability flags declared by every format driver in BloodGeo's registry.
+@derive(Copy, Eq, Show)
+pub struct DriverCapabilities {
+    pub can_read: bool
+    pub can_write: bool
+    pub random_access: bool
+    pub streaming: bool
+    pub supports_metadata: bool
+    pub supports_crs: bool
+    pub supports_compression: bool
+    pub thread_safe_read: bool
+    pub is_native: bool
+}
+
+/// Static descriptor for a registered geospatial format driver.
+@derive(Eq, Show)
+pub struct DriverDescriptor {
+    pub short_name: str
+    pub long_name: str
+    pub extensions: Vec<str>
+    pub capabilities: DriverCapabilities
+}

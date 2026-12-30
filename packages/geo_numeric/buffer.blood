@@ -1,0 +1,297 @@
+namespace geo_numeric
+
+/// Closed tagged buffer holding contiguous typed samples for all 10 geospatial dtypes.
+@derive(Eq, Show)
+pub enum TypedBuffer {
+    U8(Vec<u8>)
+    I8(Vec<i8>)
+    U16(Vec<u16>)
+    I16(Vec<i16>)
+    U32(Vec<u32>)
+    I32(Vec<i32>)
+    U64(Vec<u64>)
+    I64(Vec<i64>)
+    F32(Vec<f32>)
+    F64(Vec<f64>)
+}
+
+/// Allocates a zero-initialized buffer, enforcing `limits.max_in_memory_bytes` via checked math.
+pub fn TypedBuffer.zeroed(dtype: geo_core.DType, len: u64, limits: geo_core.ParseLimits) -> TypedBuffer fails { geo_core.GeoError } {
+    let bytes = checked_mul_u64(len, dtype.byte_width())?
+    if bytes > limits.max_in_memory_bytes {
+        fail .LimitExceeded
+    }
+    match dtype {
+        .UInt8 => .U8(Vec.filled<u8>(len, 0))
+        .Int8 => .I8(Vec.filled<i8>(len, 0))
+        .UInt16 => .U16(Vec.filled<u16>(len, 0))
+        .Int16 => .I16(Vec.filled<i16>(len, 0))
+        .UInt32 => .U32(Vec.filled<u32>(len, 0))
+        .Int32 => .I32(Vec.filled<i32>(len, 0))
+        .UInt64 => .U64(Vec.filled<u64>(len, 0))
+        .Int64 => .I64(Vec.filled<i64>(len, 0))
+        .Float32 => .F32(Vec.filled<f32>(len, 0.0f32))
+        .Float64 => .F64(Vec.filled<f64>(len, 0.0))
+    }
+}
+
+pub fn TypedBuffer.dtype(b: TypedBuffer) -> geo_core.DType {
+    match b {
+        .U8(_) => .UInt8
+        .I8(_) => .Int8
+        .U16(_) => .UInt16
+        .I16(_) => .Int16
+        .U32(_) => .UInt32
+        .I32(_) => .Int32
+        .U64(_) => .UInt64
+        .I64(_) => .Int64
+        .F32(_) => .Float32
+        .F64(_) => .Float64
+    }
+}
+
+pub fn TypedBuffer.len(b: TypedBuffer) -> u64 {
+    match b {
+        .U8(v) => v.len()
+        .I8(v) => v.len()
+        .U16(v) => v.len()
+        .I16(v) => v.len()
+        .U32(v) => v.len()
+        .I32(v) => v.len()
+        .U64(v) => v.len()
+        .I64(v) => v.len()
+        .F32(v) => v.len()
+        .F64(v) => v.len()
+    }
+}
+
+pub fn TypedBuffer.is_empty(b: TypedBuffer) -> bool {
+    b.len() == 0
+}
+
+pub fn TypedBuffer.byte_len(b: TypedBuffer) -> u64 fails { geo_core.GeoError } {
+    checked_mul_u64(b.len(), b.dtype().byte_width())?
+}
+
+/// Reads element `idx` promoted to `f64` (note: u64/i64 > 2^53 round to nearest f64).
+pub fn TypedBuffer.get_f64(b: TypedBuffer, idx: u64) -> f64 fails { geo_core.GeoError } {
+    if idx >= b.len() {
+        fail .OutOfBounds
+    }
+    match b {
+        .U8(v) => v[idx].to_f64()
+        .I8(v) => v[idx].to_f64()
+        .U16(v) => v[idx].to_f64()
+        .I16(v) => v[idx].to_f64()
+        .U32(v) => v[idx].to_f64()
+        .I32(v) => v[idx].to_f64()
+        .U64(v) => v[idx].to_f64()
+        .I64(v) => v[idx].to_f64()
+        .F32(v) => v[idx].to_f64()
+        .F64(v) => v[idx]
+    }
+}
+
+/// Casts all elements to `target` using either checked or saturating conversion policy.
+pub fn TypedBuffer.cast_to(b: TypedBuffer, target: geo_core.DType, saturating: bool, limits: geo_core.ParseLimits) -> TypedBuffer fails { geo_core.GeoError } {
+    let n = b.len()
+    let bytes = checked_mul_u64(n, target.byte_width())?
+    if bytes > limits.max_in_memory_bytes {
+        fail .LimitExceeded
+    }
+    match target {
+        .UInt8 => {
+            let out = Vec.with_capacity<u8>(n)
+            for i in 0..n {
+                let x = b.get_f64(i)?
+                let v = if saturating { x.to_u8() } else { cast_f64_to_u8_checked(x)? }
+                out.push(v)
+            }
+            .U8(out)
+        }
+        .Int8 => {
+            let out = Vec.with_capacity<i8>(n)
+            for i in 0..n {
+                let x = b.get_f64(i)?
+                let v = if saturating { x.to_i8() } else { cast_f64_to_i8_checked(x)? }
+                out.push(v)
+            }
+            .I8(out)
+        }
+        .UInt16 => {
+            let out = Vec.with_capacity<u16>(n)
+            for i in 0..n {
+                let x = b.get_f64(i)?
+                let v = if saturating { x.to_u16() } else { cast_f64_to_u16_checked(x)? }
+                out.push(v)
+            }
+            .U16(out)
+        }
+        .Int16 => {
+            let out = Vec.with_capacity<i16>(n)
+            for i in 0..n {
+                let x = b.get_f64(i)?
+                let v = if saturating { x.to_i16() } else { cast_f64_to_i16_checked(x)? }
+                out.push(v)
+            }
+            .I16(out)
+        }
+        .UInt32 => {
+            let out = Vec.with_capacity<u32>(n)
+            for i in 0..n {
+                let x = b.get_f64(i)?
+                let v = if saturating { x.to_u32_sat() } else { cast_f64_to_u32_checked(x)? }
+                out.push(v)
+            }
+            .U32(out)
+        }
+        .Int32 => {
+            let out = Vec.with_capacity<i32>(n)
+            for i in 0..n {
+                let x = b.get_f64(i)?
+                let v = if saturating { x.to_i32_sat() } else { cast_f64_to_i32_checked(x)? }
+                out.push(v)
+            }
+            .I32(out)
+        }
+        .UInt64 => {
+            let out = Vec.with_capacity<u64>(n)
+            for i in 0..n {
+                let x = b.get_f64(i)?
+                let v = if saturating { x.to_u64() } else { cast_f64_to_u64_checked(x)? }
+                out.push(v)
+            }
+            .U64(out)
+        }
+        .Int64 => {
+            let out = Vec.with_capacity<i64>(n)
+            for i in 0..n {
+                let x = b.get_f64(i)?
+                let v = if saturating { x.to_i64() } else { cast_f64_to_i64_checked(x)? }
+                out.push(v)
+            }
+            .I64(out)
+        }
+        .Float32 => {
+            let out = Vec.with_capacity<f32>(n)
+            for i in 0..n {
+                out.push(b.get_f64(i)?.to_f32())
+            }
+            .F32(out)
+        }
+        .Float64 => {
+            let out = Vec.with_capacity<f64>(n)
+            for i in 0..n {
+                out.push(b.get_f64(i)?)
+            }
+            .F64(out)
+        }
+    }
+}
+
+/// Serializes any `TypedBuffer` into little-endian raw bytes.
+pub fn TypedBuffer.to_le_bytes(b: TypedBuffer) -> Vec<u8> fails { geo_core.GeoError } {
+    let cap = b.byte_len()?
+    let out = std.bytes.Bytes.with_capacity(cap)
+    match b {
+        .U8(v) => out.push_bytes(v)
+        .I8(v) => for i in 0..v.len() { out.push_byte(v[i].to_u8()) }
+        .U16(v) => for i in 0..v.len() { out.push_u16_le(v[i]) }
+        .I16(v) => for i in 0..v.len() { out.push_u16_le(v[i].to_u16()) }
+        .U32(v) => for i in 0..v.len() { out.push_u32_le(v[i]) }
+        .I32(v) => for i in 0..v.len() { out.push_u32_le(v[i].to_u32()) }
+        .U64(v) => for i in 0..v.len() { out.push_u64_le(v[i]) }
+        .I64(v) => for i in 0..v.len() { out.push_u64_le(v[i].to_u64()) }
+        .F32(v) => for i in 0..v.len() { out.push_u32_le(v[i].to_bits()) }
+        .F64(v) => for i in 0..v.len() { out.push_u64_le(v[i].to_bits()) }
+    }
+    out.into_vec()
+}
+
+/// Decodes little-endian raw bytes into a `TypedBuffer`, validating exact alignment and `limits`.
+pub fn TypedBuffer.from_le_bytes(dtype: geo_core.DType, raw: [u8], limits: geo_core.ParseLimits) -> TypedBuffer fails { geo_core.GeoError } {
+    let bw = dtype.byte_width()
+    if raw.len() > limits.max_in_memory_bytes {
+        fail .LimitExceeded
+    }
+    if raw.len() % bw != 0 {
+        fail .InvalidDimensions
+    }
+    let n = raw.len() / bw
+    let r = std.bytes.Reader.new(raw)
+    match dtype {
+        .UInt8 => .U8(raw.to_vec())
+        .Int8 => {
+            let out = Vec.with_capacity<i8>(n)
+            for _i in 0..n {
+                let .Some(x) = r.u8() else { fail .OutOfBounds }
+                out.push(x.to_i8())
+            }
+            .I8(out)
+        }
+        .UInt16 => {
+            let out = Vec.with_capacity<u16>(n)
+            for _i in 0..n {
+                let .Some(x) = r.u16_le() else { fail .OutOfBounds }
+                out.push(x)
+            }
+            .U16(out)
+        }
+        .Int16 => {
+            let out = Vec.with_capacity<i16>(n)
+            for _i in 0..n {
+                let .Some(x) = r.u16_le() else { fail .OutOfBounds }
+                out.push(x.to_i16())
+            }
+            .I16(out)
+        }
+        .UInt32 => {
+            let out = Vec.with_capacity<u32>(n)
+            for _i in 0..n {
+                let .Some(x) = r.u32_le() else { fail .OutOfBounds }
+                out.push(x)
+            }
+            .U32(out)
+        }
+        .Int32 => {
+            let out = Vec.with_capacity<i32>(n)
+            for _i in 0..n {
+                let .Some(x) = r.u32_le() else { fail .OutOfBounds }
+                out.push(x.to_i32())
+            }
+            .I32(out)
+        }
+        .UInt64 => {
+            let out = Vec.with_capacity<u64>(n)
+            for _i in 0..n {
+                let .Some(x) = r.u64_le() else { fail .OutOfBounds }
+                out.push(x)
+            }
+            .U64(out)
+        }
+        .Int64 => {
+            let out = Vec.with_capacity<i64>(n)
+            for _i in 0..n {
+                let .Some(x) = r.u64_le() else { fail .OutOfBounds }
+                out.push(x.to_i64())
+            }
+            .I64(out)
+        }
+        .Float32 => {
+            let out = Vec.with_capacity<f32>(n)
+            for _i in 0..n {
+                let .Some(x) = r.u32_le() else { fail .OutOfBounds }
+                out.push(std.f32.from_bits(x))
+            }
+            .F32(out)
+        }
+        .Float64 => {
+            let out = Vec.with_capacity<f64>(n)
+            for _i in 0..n {
+                let .Some(x) = r.u64_le() else { fail .OutOfBounds }
+                out.push(std.f64.from_bits(x))
+            }
+            .F64(out)
+        }
+    }
+}

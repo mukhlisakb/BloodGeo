@@ -1,0 +1,146 @@
+namespace poc_core
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_ndvi(nir: [f32], red: [f32], mut out: [f32]) {
+    ndvi_simd_f32x4(nir, red, -9999.0f32, mut out)
+}
+
+test "all 10 numerical types and saturating conversions" {
+    let s = numeric_summary()
+    assert s.u8_max == 255
+    assert s.i8_min == -128
+    assert s.u64_max == std.u64.MAX
+    // Float-to-int saturates without trapping; NaN -> 0
+    assert std.f64.NAN.to_i32_sat() == 0
+    assert (1e20f64).to_i32_sat() == std.i32.MAX
+    assert (-5.0f64).to_u32_sat() == 0
+    // Wrapping arithmetic
+    assert wrapping_hash_step(std.u64.MAX, 1) == 0u64.wrapping_sub(6364136223846793005) + 2
+}
+
+test "SIMD f32x4 NDVI matches scalar and allocates zero heap" {
+    let nir: Vec<f32> = [0.8f32, 0.5f32, 0.0f32, -9999.0f32, 0.6f32, 0.9f32, std.f32.NAN, 0.4f32, 0.7f32]
+    let red: Vec<f32> = [0.2f32, 0.5f32, 0.0f32, 0.1f32, 0.2f32, 0.1f32, 0.2f32, 0.4f32, 0.3f32]
+    let out_scalar = Vec.filled<f32>(nir.len(), 0.0f32)
+    let out_simd = Vec.filled<f32>(nir.len(), 0.0f32)
+
+    ndvi_scalar(nir, red, -9999.0f32, mut out_scalar.view_of_mut())
+    check_zero_alloc_ndvi(nir, red, mut out_simd.view_of_mut())
+
+    for i in 0..nir.len() {
+        let diff = (out_scalar[i] - out_simd[i]).abs()
+        assert diff < 1e-6f32
+    }
+    // Check specific values
+    assert (out_simd[0] - 0.6f32).abs() < 1e-6f32
+    assert out_simd[2] == -9999.0f32
+    assert out_simd[3] == -9999.0f32
+    assert out_simd[6] == -9999.0f32
+}
+
+test "SIMD f64x4 FMA accumulation" {
+    let a: Vec<f64> = [1.0, 2.0, 3.0, 4.0, 5.0]
+    let b: Vec<f64> = [2.0, 3.0, 4.0, 5.0, 6.0]
+    let got = f64x4_fma_sum(a, b, 0.5)
+    // 0.5 * (2 + 6 + 12 + 20 + 30) = 35.0
+    assert (got - 35.0).abs() < 1e-12
+}
+
+test "SoA coordinate storage" {
+    let coords = Coord2D.SoA.with_capacity(4)
+    coords.push(Coord2D { x: 10.0, y: 20.0 })
+    coords.push(Coord2D { x: 30.0, y: 40.0 })
+    assert coords.len() == 2
+    let v = coords.view_of()
+    assert v.x[0] == 10.0 && v.y[1] == 40.0
+}
+
+test "WGS84 <-> Web Mercator projection roundtrip" {
+    let p = wgs84_to_web_mercator(106.8456, -6.2088)?
+    let back = web_mercator_to_wgs84(p.x, p.y)?
+    assert (back.x - 106.8456).abs() < 1e-9
+    assert (back.y - (-6.2088)).abs() < 1e-9
+    // Origin maps to (0, 0) within 1 nanometer (1 ULP of tan(PI/4) * R_earth ~ 7.08e-10 m)
+    let origin = wgs84_to_web_mercator(0.0, 0.0)?
+    assert origin.x.abs() < 1e-12 && origin.y.abs() < 1e-8
+}
+
+test "AffineTransform roundtrip and ring area" {
+    let gt = AffineTransform { a: 10.0, b: 0.0, c: 500000.0, d: 0.0, e: -10.0, f: 4000000.0 }
+    let w = gt.pixel_to_world(12.5, 4.0)
+    assert (w.x - 500125.0).abs() < 1e-9
+    assert (w.y - 3999960.0).abs() < 1e-9
+    let px = gt.world_to_pixel(w.x, w.y)?
+    assert (px.x - 12.5).abs() < 1e-9 && (px.y - 4.0).abs() < 1e-9
+
+    let sq: Vec<Coord2D> = [
+        Coord2D { x: 0.0, y: 0.0 },
+        Coord2D { x: 10.0, y: 0.0 },
+        Coord2D { x: 10.0, y: 5.0 },
+        Coord2D { x: 0.0, y: 5.0 }
+    ]
+    assert (ring_signed_area(sq) - 50.0).abs() < 1e-12
+}
+
+test "GeoJSON Point parsing via zero-alloc Cursor" {
+    let json = r#"{"type":"Point","coordinates":[125.6,10.1]}"#
+    let pt = parse_geojson_point(json)?
+    assert (pt.x - 125.6).abs() < 1e-12
+    assert (pt.y - 10.1).abs() < 1e-12
+}
+
+test "TIFF binary header and bounded Zstd roundtrip" {
+    let raw = encode_minimal_tiff_header(8)
+    let hdr = decode_tiff_header(raw)?
+    assert hdr.little_endian
+    assert hdr.version == 42
+    assert hdr.first_ifd_offset == 8
+
+    let payload = Vec.filled<u8>(4096, 42)
+    let rt = zstd_roundtrip(payload, 8192)?
+    assert rt.len() == 4096 && rt[0] == 42 && rt[4095] == 42
+
+    // Bomb protection: max_out smaller than payload must fail cleanly
+    let bomb_err = try { let _ = zstd_roundtrip(payload, 64)?; false } catch { TiffError.DecompressionFailed => true, _ => ? }
+    assert bomb_err
+}
+
+/// Built-in seeded tape property test: Web Mercator roundtrip across arbitrary coordinates.
+test "property: Web Mercator roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let lon_i = t.pick(36000)
+    let lat_i = t.pick(16000)
+    let lon = (lon_i.to_f64() / 100.0) - 180.0
+    let lat = (lat_i.to_f64() / 100.0) - 80.0
+    let m = wgs84_to_web_mercator(lon, lat)?
+    let back = web_mercator_to_wgs84(m.x, m.y)?
+    assert (back.x - lon).abs() < 1e-8
+    assert (back.y - lat).abs() < 1e-8
+}
+
+/// Microbenchmarks for blood bench validation.
+pub fn bench_ndvi_scalar(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 4096
+    let nir = Vec.filled<f32>(n, 0.75f32)
+    let red = Vec.filled<f32>(n, 0.25f32)
+    let out = Vec.filled<f32>(n, 0.0f32)
+    let acc: u64 = 0
+    while b.step() {
+        ndvi_scalar(nir, red, -9999.0f32, mut out.view_of_mut())
+        acc = acc.wrapping_add(out[0].to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_ndvi_simd(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 4096
+    let nir = Vec.filled<f32>(n, 0.75f32)
+    let red = Vec.filled<f32>(n, 0.25f32)
+    let out = Vec.filled<f32>(n, 0.0f32)
+    let acc: u64 = 0
+    while b.step() {
+        ndvi_simd_f32x4(nir, red, -9999.0f32, mut out.view_of_mut())
+        acc = acc.wrapping_add(out[0].to_bits().to_u64())
+    }
+    acc
+}

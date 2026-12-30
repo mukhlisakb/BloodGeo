@@ -1,0 +1,59 @@
+namespace poc_runtime
+
+/// Demonstrates capability-typed storage service for BloodGeo drivers.
+pub service GeoStore {
+    fn read_header(path: str) -> poc_core.TiffHeader fails { std.sys.IoError, poc_core.TiffError }
+}
+
+pub layer GeoStore.Fs: GeoStore needs { std.sys.Fs } {
+    fn read_header(path: str) -> poc_core.TiffHeader fails { std.sys.IoError, poc_core.TiffError } {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let buf = std.bytes.Bytes.with_capacity(8)
+        let _ = std.sys.Fs.read_at(fd, 0, 8, mut buf)?
+        poc_core.decode_tiff_header(buf.view_of())?
+    }
+}
+
+pub layer GeoStore.Mock: GeoStore {
+    fn read_header(_path: str) -> poc_core.TiffHeader fails { std.sys.IoError, poc_core.TiffError } {
+        poc_core.TiffHeader { little_endian: true, version: 42, first_ifd_offset: 8 }
+    }
+}
+
+/// Zero-copy mmap read of a TIFF header using linear std.ReadMap.
+priv fn read_header_mmap(path: str) -> poc_core.TiffHeader needs { std.sys.Fs } fails { std.sys.IoError, poc_core.TiffError, std.os.Errno } {
+    let os_path = std.path.OsPath.from_str(path)
+    let map = std.sys.Fs.mmap_ro_os(os_path)?
+    defer std.ReadMap.close(move map)?
+    poc_core.decode_tiff_header(map.view_of())?
+}
+
+/// Parallel tile NDVI processing using std.tasks.par_for_chunks_mut.
+pub fn ndvi_parallel_tiles(nir: [f32], red: [f32], nodata: f32, tile_pixels: u64, mut out: [f32]) needs { std.tasks.Tasks } requires nir.len() == red.len() && nir.len() == out.len() && tile_pixels > 0 {
+    std.tasks.par_for_chunks_mut(mut out, tile_pixels) { chunk_idx, mut chunk =>
+        let start = chunk_idx * tile_pixels
+        let end = start + chunk.len()
+        poc_core.ndvi_simd_f32x4(nir[start..end], red[start..end], nodata, mut chunk)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 16384
+        let nir = Vec.filled<f32>(n, 0.8f32)
+        let red = Vec.filled<f32>(n, 0.2f32)
+        let out = Vec.filled<f32>(n, 0.0f32)
+        ndvi_parallel_tiles(nir, red, -9999.0f32, 1024, mut out.view_of_mut())
+        let width = std.tasks.Tasks.width()
+        try {
+            std.sys.Stdio.write_out("BloodGeo Phase 0 PoC OK (workers=$width, ndvi[0]=${out[0]})\n")?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("BloodGeo PoC error: $e")
+                1
+            }
+        }
+    }
+}

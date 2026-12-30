@@ -1,0 +1,18 @@
+namespace geo_io
+
+/// Structured I/O, format parsing, codec, and security-limit error enum.
+@derive(Copy, Eq, Show)
+pub enum IoError {
+    System(std.sys.IoKind)
+    OsErrno(i32)
+    UnexpectedEof
+    InvalidMagic
+    MalformedHeader
+    UnsupportedFormat
+    UnsupportedCompression
+    DecompressionFailed
+    LimitExceeded
+    InvalidUtf8
+    ParseError
+    Geo(geo_core.GeoError)
+}

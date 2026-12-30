@@ -1,0 +1,220 @@
+namespace geo_numeric
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_ops(a: [f32], b: [f32], mut out: [f32]) fails { geo_core.GeoError } {
+    add_f32_into(a, b, mut out)?
+    normalized_diff_f32_into(a, b, .Float(-9999.0), .Float(-9999.0), -9999.0f32, 1e-12f32, mut out)?
+}
+
+test "DType promotion matrix and checked vs saturating casts" {
+    assert promote_dtype(.UInt8, .Int8) == .Int16
+    assert promote_dtype(.UInt16, .Int16) == .Int32
+    assert promote_dtype(.UInt32, .Int32) == .Int64
+    assert promote_dtype(.UInt64, .Int64) == .Float64
+    assert promote_dtype(.UInt16, .Float32) == .Float32
+    assert promote_dtype(.Int32, .Float32) == .Float64
+    assert promote_dtype(.Float32, .Float64) == .Float64
+
+    assert cast_f64_to_u8_checked(255.9)? == 255
+    let nan_fail = try { let _ = cast_f64_to_i32_checked(std.f64.NAN)?; false } catch { geo_core.GeoError.NumericOverflow => true, _ => ? }
+    let neg_u8_fail = try { let _ = cast_f64_to_u8_checked(-1.0)?; false } catch { geo_core.GeoError.NumericOverflow => true, _ => ? }
+    let ov_i64 = try { let _ = checked_add_i64(std.i64.MAX, 1)?; false } catch { geo_core.GeoError.NumericOverflow => true, _ => ? }
+    let div0 = try { let _ = checked_div_i64(10, 0)?; false } catch { geo_core.GeoError.DivisionByZero => true, _ => ? }
+    assert nan_fail && neg_u8_fail && ov_i64 && div0
+}
+
+test "TypedBuffer all 10 dtypes LE serialization roundtrip and ParseLimits" {
+    let lim = geo_core.ParseLimits.default()
+    let dtypes: [geo_core.DType; 10] = [
+        .UInt8, .Int8, .UInt16, .Int16, .UInt32, .Int32, .UInt64, .Int64, .Float32, .Float64
+    ]
+    for i in 0..dtypes.len() {
+        let dt = dtypes[i]
+        let buf = TypedBuffer.zeroed(dt, 8, lim)?
+        assert buf.dtype() == dt && buf.len() == 8
+        let raw = buf.to_le_bytes()?
+        assert raw.len() == 8 * dt.byte_width()
+        let decoded = TypedBuffer.from_le_bytes(dt, raw, lim)?
+        assert decoded == buf
+    }
+
+    // Specific IEEE 754 f64 + signed i16 roundtrip
+    let fbuf = TypedBuffer.F64([-1.5, 0.0, 3.141592653589793, 1e100])
+    let fraw = fbuf.to_le_bytes()?
+    let fdec = TypedBuffer.from_le_bytes(.Float64, fraw, lim)?
+    assert fdec == fbuf
+
+    // Enforce ParseLimits memory ceiling
+    let tiny_lim = geo_core.ParseLimits { max_in_memory_bytes: 16, ..lim }
+    let too_big = try { let _ = TypedBuffer.zeroed(.Float64, 10, tiny_lim)?; false } catch { geo_core.GeoError.LimitExceeded => true, _ => ? }
+    assert too_big
+}
+
+test "NdLayout strided slicing, axis flip, transpose, and broadcasting" {
+    let lay = NdLayout.c_contiguous([4, 6])?
+    assert lay.is_c_contiguous() && lay.len()? == 24
+    assert lay.linear_index([2, 3])? == 15
+
+    // Slice rows [1..4) step 2 -> rows 1, 3; cols [2..6) step 2 -> cols 2, 4
+    let s1 = lay.slice_axis(0, 1, 4, 2)?
+    let s2 = s1.slice_axis(1, 2, 6, 2)?
+    assert !s2.is_c_contiguous()
+    assert s2.linear_index([0, 0])? == 1 * 6 + 2
+    assert s2.linear_index([1, 1])? == 3 * 6 + 4
+
+    // Flip axis 0 (row reversal via negative stride)
+    let flipped = lay.flip_axis(0)?
+    assert flipped.linear_index([0, 2])? == 3 * 6 + 2
+    assert flipped.linear_index([3, 2])? == 0 * 6 + 2
+
+    // Transpose 2D
+    let tr = lay.transpose_2d()?
+    assert tr.shape[0] == 6 && tr.shape[1] == 4
+    assert tr.linear_index([3, 2])? == 2 * 6 + 3
+
+    // Broadcasting rules
+    let bs = broadcast_shapes([3, 1, 5], [4, 5])?
+    assert bs == [3, 4, 5]
+    let bad_bs = try { let _ = broadcast_shapes([3, 4], [2, 4])?; false } catch { geo_core.GeoError.GridMismatch => true, _ => ? }
+    assert bad_bs
+}
+
+test "Array2D slicing, masked ops, zero-alloc kernels, matmul, and 3x3 convolution" {
+    let raw: Vec<f32> = [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32,
+        5.0f32, 6.0f32, 7.0f32, 8.0f32,
+        9.0f32, 10.0f32, 11.0f32, 12.0f32,
+    ]
+    let arr = Array2D.from_vec<f32>(3, 4, move raw)?
+    let win = geo_core.RasterWindow.new(1, 1, 2, 2)?
+    let sub = arr.slice_window(win)?
+    assert sub.height() == 2 && sub.width() == 2
+    assert sub.get_copy(0, 0)? == 6.0f32 && sub.get_copy(1, 1)? == 11.0f32
+
+    // Zero-alloc inner kernel check
+    let a: Vec<f32> = [0.8f32, 0.5f32, -9999.0f32, 0.0f32]
+    let b: Vec<f32> = [0.2f32, 0.5f32, 0.1f32, 0.0f32]
+    let out = Vec.filled<f32>(4, 0.0f32)
+    check_zero_alloc_ops(a, b, mut out.view_of_mut())?
+    assert (out[0] - 0.6f32).abs() < 1e-6f32
+    assert out[1] == 0.0f32 && out[2] == -9999.0f32 && out[3] == -9999.0f32
+
+    // Masked addition & division
+    let m1 = masked_f32_from_array(Array2D.from_vec<f32>(2, 2, [10.0f32, -9999.0f32, 20.0f32, std.f32.NAN])?, .Float(-9999.0))?
+    let m2 = masked_f32_from_array(Array2D.from_vec<f32>(2, 2, [2.0f32, 5.0f32, 0.0f32, 1.0f32])?, .Float(-9999.0))?
+    let sum_m = masked_add_f32(m1, m2, .Float(-9999.0))?
+    assert sum_m.mask.count_valid() == 2
+    assert sum_m.values.get_copy(0, 0)? == 12.0f32 && sum_m.values.get_copy(0, 1)? == -9999.0f32
+    let div_m = masked_div_f32(m1, m2, .Float(-9999.0))?
+    assert div_m.mask.count_valid() == 1
+    assert div_m.values.get_copy(0, 0)? == 5.0f32 && div_m.values.get_copy(1, 0)? == -9999.0f32
+
+    // Matmul 2x3 * 3x2
+    let ma = Array2D.from_vec<f64>(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let mb = Array2D.from_vec<f64>(3, 2, [7.0, 8.0, 9.0, 10.0, 11.0, 12.0])?
+    let mc = matmul_f64(ma, mb)?
+    assert mc.get_copy(0, 0)? == 58.0 && mc.get_copy(0, 1)? == 64.0
+    assert mc.get_copy(1, 0)? == 139.0 && mc.get_copy(1, 1)? == 154.0
+
+    // 3x3 box-blur convolution with Clamp border
+    let ones = Array2D.filled<f32>(4, 4, 9.0f32)?
+    let box_k: [f32; 9] = [1.0f32 / 9.0f32; 9]
+    let blurred = convolve_3x3_f32(ones, box_k, .Float(-9999.0), .Clamp)?
+    assert (blurred.get_copy(0, 0)? - 9.0f32).abs() < 1e-5f32
+    assert (blurred.get_copy(2, 2)? - 9.0f32).abs() < 1e-5f32
+}
+
+test "Welford/Chan stats, histogram, and percentiles match analytical values" {
+    let vals: Vec<f64> = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0, std.f64.NAN, -9999.0]
+    let .Some(st) = stats_f64(vals, .Float(-9999.0)) else { assert false; return }
+    assert st.count == 8 && st.nodata_count == 2
+    assert st.min == 2.0 && st.max == 9.0
+    assert (st.sum - 40.0).abs() < 1e-12
+    assert (st.mean - 5.0).abs() < 1e-12
+    assert (st.variance_pop - 4.0).abs() < 1e-12
+    assert (st.std_pop - 2.0).abs() < 1e-12
+
+    let h = histogram_f64(vals, 4, 2.0, 10.0, .Float(-9999.0))?
+    // Bins: [2,4)->1 (2), [4,6)->5 (4,4,4,5,5), [6,8)->1 (7), [8,10]->1 (9)
+    assert h.counts == [1, 5, 1, 1] && h.underflow == 0 && h.overflow == 0
+
+    let .Some(med) = median_f64(vals, .Float(-9999.0))? else { assert false; return }
+    assert (med - 4.5).abs() < 1e-12
+    let .Some(p25) = percentile_f64(vals, 25.0, .Float(-9999.0))? else { assert false; return }
+    assert (p25 - 4.0).abs() < 1e-12
+    let .Some(p75) = percentile_f64(vals, 75.0, .Float(-9999.0))? else { assert false; return }
+    assert (p75 - 5.5).abs() < 1e-12
+}
+
+test "property: Chan parallel stats merge equals single-pass Welford" {
+    verify.property(seed: 303, trials: 100) { mut t =>
+        let n = t.pick(200) + 2
+        let split = t.pick(n - 1) + 1
+        let data = Vec.with_capacity<f64>(n)
+        for _i in 0..n {
+            let v = (t.pick(20000).to_f64() - 10000.0) * 0.01
+            data.push(v)
+        }
+        let full = StatsAccumulator.new()
+        let left = StatsAccumulator.new()
+        let right = StatsAccumulator.new()
+        for i in 0..n {
+            full.push(data[i])
+            if i < split {
+                left.push(data[i])
+            } else {
+                right.push(data[i])
+            }
+        }
+        let merged = StatsAccumulator.merge(left, right)
+        let .Some(sf) = full.finalize() else { return false }
+        let .Some(sm) = merged.finalize() else { return false }
+        sf.count == sm.count
+            && sf.min == sm.min
+            && sf.max == sm.max
+            && (sf.mean - sm.mean).abs() < 1e-10
+            && (sf.variance_pop - sm.variance_pop).abs() < 1e-8
+    }
+}
+
+/// Phase 1 microbenchmarks for `blood bench`.
+pub fn bench_add_f32_64k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 65536
+    let a = Vec.filled<f32>(n, 1.25f32)
+    let rhs = Vec.filled<f32>(n, 2.75f32)
+    let out = Vec.filled<f32>(n, 0.0f32)
+    let acc: u64 = 0
+    while b.step() {
+        let .Ok(()) = try add_f32_into(a, rhs, mut out.view_of_mut()) else { return 0 }
+        acc = acc.wrapping_add(out[0].to_bits().to_u64())
+    }
+    acc
+}
+
+pub fn bench_stats_f32_64k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 65536
+    let data = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        data.push(((i % 1000).to_f32()) * 0.1f32)
+    }
+    let acc: u64 = 0
+    while b.step() {
+        if stats_f32(data, .Float(-9999.0)) is .Some(st) {
+            acc = acc.wrapping_add(st.mean.to_bits())
+        }
+    }
+    acc
+}
+
+pub fn bench_normalized_diff_f32_64k(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 65536
+    let nir = Vec.filled<f32>(n, 0.78f32)
+    let red = Vec.filled<f32>(n, 0.22f32)
+    let out = Vec.filled<f32>(n, 0.0f32)
+    let acc: u64 = 0
+    while b.step() {
+        let .Ok(()) = try normalized_diff_f32_into(nir, red, .Float(-9999.0), .Float(-9999.0), -9999.0f32, 1e-12f32, mut out.view_of_mut()) else { return 0 }
+        acc = acc.wrapping_add(out[0].to_bits().to_u64())
+    }
+    acc
+}

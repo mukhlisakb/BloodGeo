@@ -1,0 +1,240 @@
+namespace geo_io
+
+test "Driver registry discovery and magic-byte detection" {
+    let all = list_drivers()
+    assert all.len() == 3
+    assert find_driver("gtiff") is .Some(_)
+    assert find_driver("AAIGrid") is .Some(_)
+    assert find_driver("nonexistent") is .None
+
+    let tiff_le: [u8; 4] = ['I', 'I', 42, 0]
+    let tiff_be: [u8; 4] = ['M', 'M', 0, 42]
+    assert detect_driver_bytes(tiff_le) == .Some(.GeoTiff)
+    assert detect_driver_bytes(tiff_be) == .Some(.GeoTiff)
+    assert detect_driver_bytes("ncols 10\n") == .Some(.AsciiGrid)
+    assert detect_driver_path("scene.TIF") == .Some(.GeoTiff)
+    assert detect_driver_path("dem.asc") == .Some(.AsciiGrid)
+}
+
+test "All 5 compression codecs roundtrip, horizontal predictor, and decompression bomb protection" {
+    // Mixed repetitive + varied data exercising LZW dictionary growth/resets and PackBits runs.
+    let src = Vec.with_capacity<u8>(8192)
+    for i in 0..8192 {
+        if i % 64 < 20 {
+            src.push(77)
+        } else {
+            src.push(((i * 31 + 17) & 0xFF).to_u8())
+        }
+    }
+    let comps: [TiffCompression; 5] = [.None, .PackBits, .Lzw, .Deflate, .Zstd]
+    for i in 0..comps.len() {
+        let c = comps[i]
+        let enc = compress_chunk(c, src)
+        let dec = decompress_chunk(c, enc, 8192)?
+        assert dec == src
+
+        // Bomb protection: max_out smaller than actual output must fail cleanly (never OOM/trap)
+        let bomb_rejected = try {
+            let _ = decompress_chunk(c, enc, 64)?
+            false
+        } catch {
+            IoError.LimitExceeded | IoError.DecompressionFailed => true
+            _ => ?
+        }
+        assert bomb_rejected
+    }
+
+    // Horizontal differencing predictor roundtrip for 8-bit and 16-bit samples
+    let buf16 = Vec.with_capacity<u8>(64)
+    for i in 0..64 { buf16.push(((i * 13) & 0xFF).to_u8()) }
+    let orig16 = buf16.clone()
+    predictor_horiz_encode_le(mut buf16.view_of_mut(), 16, 2, 1, 16)
+    predictor_horiz_decode_le(mut buf16.view_of_mut(), 16, 2, 1, 16)
+    assert buf16 == orig16
+}
+
+test "ESRI ASCII Grid roundtrip including xllcenter/yllcenter and ParseLimits" {
+    let asc = "ncols 3\nnrows 2\nxllcenter 105.0\nyllcenter 205.0\ncellsize 10.0\nNODATA_value -9999\n1.5 2.5 -9999\n4.0 5.5 6.0\n"
+    let lim = geo_core.ParseLimits.default()
+    let r = parse_ascii_grid(asc, lim)?
+    assert r.width == 3 && r.height == 2
+    // xllcenter=105, cs=10 -> xllcorner=100; yllcenter=205 -> yllcorner=200 -> y_top=220
+    assert (r.transform.c - 100.0).abs() < 1e-12
+    assert (r.transform.f - 220.0).abs() < 1e-12
+    assert r.bands[0].get_f64(0, 0)? == 1.5
+    assert !r.bands[0].is_valid_at(2)?
+    assert r.bands[0].get_f64(1, 2)? == 6.0
+
+    let encoded = encode_ascii_grid(r)?
+    let rt = parse_ascii_grid(encoded, lim)?
+    assert rt.width == 3 && rt.height == 2 && rt.transform == r.transform
+    for row in 0..2 {
+        for col in 0..3 {
+            assert rt.bands[0].get_f64(row, col)? == r.bands[0].get_f64(row, col)?
+        }
+    }
+}
+
+test "GeoTIFF roundtrip across all 5 compressions, tiled/striped, multiband, predictor, and GeoKeys" {
+    let lim = geo_core.ParseLimits.default()
+    let gt = geo_core.AffineTransform.north_up(500000.0, 4000000.0, 10.0, 10.0)?
+    let w: u64 = 35
+    let h: u64 = 29
+
+    // 3-band f32 GeoTIFF with EPSG:3857 & GDAL_NODATA across all 5 compressions (both striped & tiled)
+    let b1 = Vec.with_capacity<f32>(w * h)
+    let b2 = Vec.with_capacity<f32>(w * h)
+    let b3 = Vec.with_capacity<f32>(w * h)
+    for i in 0..(w * h) {
+        b1.push(if i == 0 { -9999.0f32 } else { (i % 100).to_f32() * 0.25f32 })
+        b2.push(((i * 3) % 97).to_f32() * 0.5f32)
+        b3.push(((i * 7) % 53).to_f32() - 10.0f32)
+    }
+    let bands = Vec.with_capacity<geo_raster.RasterBand>(3)
+    bands.push(geo_raster.RasterBand.from_f32(1, w, h, move b1, .Float(-9999.0))?)
+    bands.push(geo_raster.RasterBand.from_f32(2, w, h, move b2, .Float(-9999.0))?)
+    bands.push(geo_raster.RasterBand.from_f32(3, w, h, move b3, .Float(-9999.0))?)
+    let r = geo_raster.Raster.new(w, h, gt, geo_core.Crs.web_mercator(), move bands)?
+
+    let comps: [TiffCompression; 5] = [.None, .PackBits, .Lzw, .Deflate, .Zstd]
+    for ci in 0..comps.len() {
+        let tiled = ci % 2 == 1
+        let opts = GeoTiffWriteOptions {
+            compression: comps[ci]
+            tiled
+            tile_width: 16
+            tile_height: 16
+            rows_per_strip: 8
+            horizontal_predictor: false
+        }
+        let bytes = encode_geotiff(r, opts)?
+        let dec = decode_geotiff(bytes, lim)?
+        assert dec.width == w && dec.height == h && dec.band_count() == 3
+        assert dec.crs.epsg_code() == .Some(3857)
+        assert dec.transform == gt
+        assert dec.bands[0].nodata == .Float(-9999.0)
+        for bi in 0..3 {
+            assert dec.bands[bi].data == r.bands[bi].data
+        }
+    }
+
+    // 16-bit integer GeoTIFF with Horizontal Differencing Predictor + Deflate + EPSG:4326 + rotated transform
+    let rot = geo_core.AffineTransform.new(0.01, 0.002, 106.0, -0.002, -0.01, -6.0)?
+    let u16_vals = Vec.with_capacity<u16>(w * h)
+    for i in 0..(w * h) { u16_vals.push((i * 17 % 65535).to_u16()) }
+    let iband = geo_raster.RasterBand.new(1, w, h, .U16(move u16_vals), .Int(0))?
+    let ir = geo_raster.Raster.single_band(rot, geo_core.Crs.wgs84(), move iband)?
+    let pred_opts = GeoTiffWriteOptions {
+        compression: .Deflate
+        tiled: true
+        tile_width: 16
+        tile_height: 16
+        rows_per_strip: 16
+        horizontal_predictor: true
+    }
+    let pred_bytes = encode_geotiff(ir, pred_opts)?
+    let pred_dec = decode_geotiff(pred_bytes, lim)?
+    assert pred_dec.crs.epsg_code() == .Some(4326)
+    assert pred_dec.transform == rot
+    assert pred_dec.bands[0].data == ir.bands[0].data
+}
+
+test "RasterDataset linear mmap windowed and tiled reading via TempDir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodgeo_io")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tiled_scene.tif")?
+        let lim = geo_core.ParseLimits.default()
+
+        let w: u64 = 48
+        let h: u64 = 40
+        let vals = Vec.with_capacity<f32>(w * h)
+        for row in 0..h {
+            for col in 0..w {
+                vals.push((row * 100 + col).to_f32())
+            }
+        }
+        let gt = geo_core.AffineTransform.north_up(1000.0, 2000.0, 5.0, 5.0)?
+        let band = geo_raster.RasterBand.from_f32(1, w, h, move vals, .Float(-9999.0))?
+        let r = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), move band)?
+        let opts = GeoTiffWriteOptions {
+            compression: .Zstd
+            tiled: true
+            tile_width: 16
+            tile_height: 16
+            rows_per_strip: 16
+            horizontal_predictor: false
+        }
+        write_geotiff(path, r, opts)?
+
+        // Open linear zero-copy mmap dataset and read a window spanning multiple tiles.
+        let ds = RasterDataset.open(path, lim)?
+        defer RasterDataset.close_quiet(move ds)
+        assert ds.width() == w && ds.height() == h && ds.band_count() == 1
+        assert ds.crs().epsg_code() == .Some(3857)
+
+        let win = geo_core.RasterWindow.new(10, 12, 20, 15)?
+        let sub = ds.read_window(win)?
+        assert sub.width == 20 && sub.height == 15
+        assert sub.transform.c == 1050.0 && sub.transform.f == 1940.0
+        for lr in 0..15 {
+            for lc in 0..20 {
+                let expected = ((12 + lr) * 100 + (10 + lc)).to_f64()
+                assert sub.bands[0].get_f64(lr, lc)? == expected
+            }
+        }
+
+        // Read single edge tile (col=2, row=2 -> 16x8 pixels at offset 32, 32)
+        let tile = ds.read_tile(geo_core.TileId { col: 2, row: 2 })?
+        assert tile.width == 16 && tile.height == 8
+        assert tile.bands[0].get_f64(0, 0)? == 3232.0
+    }
+}
+
+test "Adversarial GeoTIFF security defenses: truncated, bad magic, IFD cycle, absurd dimensions" {
+    let lim = geo_core.ParseLimits.default()
+
+    // 1. Empty / truncated files fail cleanly without trapping
+    let e0 = try { let _ = decode_geotiff([], lim)?; false } catch { IoError.UnexpectedEof => true, _ => ? }
+    let e1 = try { let _ = decode_geotiff(b"II\x2a\x00", lim)?; false } catch { IoError.UnexpectedEof => true, _ => ? }
+    let e2 = try { let _ = decode_geotiff(b"XX\x2a\x00\x08\x00\x00\x00", lim)?; false } catch { IoError.InvalidMagic => true, _ => ? }
+    assert e0 && e1 && e2
+
+    // 2. Cyclic IFD offset attack: IFD at offset 8 with 0 entries pointing next_ifd back to 8!
+    let cycle = std.bytes.Bytes.with_capacity(16)
+    cycle.push_byte('I'); cycle.push_byte('I')
+    cycle.push_u16_le(42)
+    cycle.push_u32_le(8)
+    cycle.push_u16_le(0) // 0 entries
+    cycle.push_u32_le(8) // cyclic next IFD -> offset 8!
+    let cyc_err = try { let _ = decode_geotiff(cycle.view_of(), lim)?; false } catch { IoError.MalformedHeader => true, _ => ? }
+    assert cyc_err
+
+    // 3. Absurd dimensions (width = 2_000_000 > max_raster_width) rejected before allocation
+    let huge = std.bytes.Bytes.with_capacity(64)
+    huge.push_byte('I'); huge.push_byte('I'); huge.push_u16_le(42); huge.push_u32_le(8)
+    huge.push_u16_le(2)
+    // Tag 256 (ImageWidth) = 2_000_000
+    huge.push_u16_le(256); huge.push_u16_le(4); huge.push_u32_le(1); huge.push_u32_le(2_000_000)
+    // Tag 257 (ImageLength) = 10
+    huge.push_u16_le(257); huge.push_u16_le(4); huge.push_u32_le(1); huge.push_u32_le(10)
+    huge.push_u32_le(0)
+    let lim_err = try { let _ = decode_geotiff(huge.view_of(), lim)?; false } catch { IoError.LimitExceeded => true, _ => ? }
+    assert lim_err
+}
+
+/// VM fuzz target: arbitrary untrusted bytes MUST never trap in `decode_geotiff` or `lzw_decode`.
+test "fuzz: GeoTIFF & LZW decoders never trap on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n = t.pick(96)
+    let buf = Vec.with_capacity<u8>(n)
+    for _i in 0..n {
+        buf.push(t.pick(256).to_u8())
+    }
+    let lim = geo_core.ParseLimits { max_in_memory_bytes: 65536, max_tile_bytes: 16384, ..geo_core.ParseLimits.default() }
+    let r1 = try decode_geotiff(buf, lim)
+    let r2 = try lzw_decode(buf, 4096)
+    let r3 = try packbits_decode(buf, 4096)
+    // Any Ok or Err is acceptable; crashing/trapping fails the fuzz test!
+    assert (r1.is_ok() || r1.is_err()) && (r2.is_ok() || r2.is_err()) && (r3.is_ok() || r3.is_err())
+}

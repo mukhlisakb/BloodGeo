@@ -1,0 +1,52 @@
+namespace poc_ffi
+
+pub shareable extern service GeoCHelper {
+    fn haversine_m(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> f64 = "geo_c_haversine_m"
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct GeoBBoxC {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+pub fn c_haversine_distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 needs { GeoCHelper } {
+    GeoCHelper.haversine_m(lat1, lon1, lat2, lon2)
+}
+
+@export("bloodgeo_poc_bbox_area")
+pub fn export_bbox_area(b: GeoBBoxC) -> f64 {
+    if b.max_x < b.min_x || b.max_y < b.min_y {
+        0.0
+    } else {
+        (b.max_x - b.min_x) * (b.max_y - b.min_y)
+    }
+}
+
+@export("bloodgeo_poc_ndvi_pixel")
+pub fn export_ndvi_pixel(nir: f32, red: f32, nodata: f32) -> f32 {
+    if nir.is_nan() || red.is_nan() || nir == nodata || red == nodata {
+        nodata
+    } else {
+        let den = nir + red
+        if den == 0.0f32 { nodata } else { (nir - red) / den }
+    }
+}
+
+test "extern service C FFI haversine matches analytical value" {
+    provide { GeoCHelper } {
+        // 1 degree of latitude along meridian ~ 111,195 m on mean Earth radius
+        let d = c_haversine_distance_m(0.0, 0.0, 1.0, 0.0)
+        assert d > 111190.0 && d < 111200.0
+        assert c_haversine_distance_m(10.0, 20.0, 10.0, 20.0) == 0.0
+    }
+}
+
+test "C ABI exported functions work directly" {
+    let b = GeoBBoxC { min_x: 0.0, min_y: 0.0, max_x: 10.0, max_y: 5.0 }
+    assert export_bbox_area(b) == 50.0
+    assert (export_ndvi_pixel(0.8f32, 0.2f32, -9999.0f32) - 0.6f32).abs() < 1e-6f32
+}

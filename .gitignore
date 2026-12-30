@@ -1,0 +1,33 @@
+# Blood compiler & build artifacts
+.blood/
+*.profraw
+*.profdata
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.wasm
+*.out
+
+# Local documentation archive (excluded by repository policy)
+docs/
+
+# Local AI agent skill metadata
+.agents/
+skills-lock.json
+
+# Python / differential test artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

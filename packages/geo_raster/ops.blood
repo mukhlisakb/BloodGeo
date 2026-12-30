@@ -1,0 +1,282 @@
+namespace geo_raster
+
+/// Binary element-wise raster arithmetic operation.
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Add
+    Sub
+    Mul
+    Div
+    Min
+    Max
+}
+
+/// Inclusive range reclassification rule `[min_val, max_val] -> out_val`.
+@derive(Copy, Eq, Show)
+pub struct ReclassRule {
+    pub min_val: f64
+    pub max_val: f64
+    pub out_val: f64
+}
+
+priv fn nodata_fill_f64(nd: geo_core.NoData) -> f64 {
+    match nd {
+        .Float(v) => v
+        .Int(v) => v.to_f64()
+        .UInt(v) => v.to_f64()
+        .None => std.f64.NAN
+    }
+}
+
+priv fn nodata_fill_f32(nd: geo_core.NoData) -> f32 {
+    nodata_fill_f64(nd).to_f32()
+}
+
+/// Evaluates `op(a, b)` pixel-wise in `f32`, propagating `NoData` and `ValidityMask` strictly.
+/// Division by zero yields `out_nodata`.
+pub fn binary_op_bands_f32(
+    a: RasterBand,
+    b: RasterBand,
+    op: BinaryOp,
+    out_nodata: geo_core.NoData,
+) -> RasterBand fails { geo_core.GeoError } {
+    if a.width != b.width || a.height != b.height {
+        fail .GridMismatch
+    }
+    let n = a.pixel_count()
+    let fill = nodata_fill_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let out_mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        let va_ok = a.is_valid_at(i)?
+        let vb_ok = b.is_valid_at(i)?
+        if !va_ok || !vb_ok {
+            out_mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let av = a.data.get_f64(i)?
+            let bv = b.data.get_f64(i)?
+            match op {
+                .Add => out.push((av + bv).to_f32())
+                .Sub => out.push((av - bv).to_f32())
+                .Mul => out.push((av * bv).to_f32())
+                .Div => {
+                    if bv == 0.0 {
+                        out_mask.set_valid(i, false)?
+                        out.push(fill)
+                    } else {
+                        out.push((av / bv).to_f32())
+                    }
+                }
+                .Min => out.push(std.f64.min(av, bv).to_f32())
+                .Max => out.push(std.f64.max(av, bv).to_f32())
+            }
+        }
+    }
+    let band = RasterBand.from_f32(1, a.width, a.height, move out, out_nodata)?
+    RasterBand { mask: .Some(out_mask), ..band }
+}
+
+/// Computes normalized difference `(a - b) / (a + b)` as an `f32` `RasterBand`.
+/// Emits `out_nodata` when either input is invalid/NoData or `|a + b| <= eps`.
+pub fn normalized_diff_bands(
+    a: RasterBand,
+    b: RasterBand,
+    out_nodata: geo_core.NoData,
+    eps: f64,
+) -> RasterBand fails { geo_core.GeoError } {
+    if a.width != b.width || a.height != b.height {
+        fail .GridMismatch
+    }
+    if eps < 0.0 || !eps.is_finite() {
+        fail .InvalidArgument
+    }
+    let n = a.pixel_count()
+    let fill = nodata_fill_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let out_mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !a.is_valid_at(i)? || !b.is_valid_at(i)? {
+            out_mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let av = a.data.get_f64(i)?
+            let bv = b.data.get_f64(i)?
+            let den = av + bv
+            if den.abs() <= eps {
+                out_mask.set_valid(i, false)?
+                out.push(fill)
+            } else {
+                out.push(((av - bv) / den).to_f32())
+            }
+        }
+    }
+    let band = RasterBand.from_f32(1, a.width, a.height, move out, out_nodata)?
+    RasterBand { mask: .Some(out_mask), ..band }
+}
+
+/// Applies radiometric linear scaling `out = val * scale + offset`, preserving NoData/masks.
+pub fn scale_offset_band(band: RasterBand, scale: f64, offset: f64, out_nodata: geo_core.NoData) -> RasterBand fails { geo_core.GeoError } {
+    if !scale.is_finite() || !offset.is_finite() {
+        fail .InvalidArgument
+    }
+    let n = band.pixel_count()
+    let fill = nodata_fill_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let out_mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !band.is_valid_at(i)? {
+            out_mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let v = band.data.get_f64(i)?
+            out.push(std.f64.fma(v, scale, offset).to_f32())
+        }
+    }
+    let res = RasterBand.from_f32(band.index, band.width, band.height, move out, out_nodata)?
+    RasterBand { mask: .Some(out_mask), color_interp: band.color_interp, ..res }
+}
+
+/// Conditional thresholding: valid pixels in `[min_inc, max_inc]` map to `true_val`, else `false_val`.
+pub fn threshold_band(
+    band: RasterBand,
+    min_inc: f64,
+    max_inc: f64,
+    true_val: f32,
+    false_val: f32,
+    out_nodata: geo_core.NoData,
+) -> RasterBand fails { geo_core.GeoError } {
+    if !min_inc.is_finite() || !max_inc.is_finite() || min_inc > max_inc {
+        fail .InvalidArgument
+    }
+    let n = band.pixel_count()
+    let fill = nodata_fill_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let out_mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !band.is_valid_at(i)? {
+            out_mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let v = band.data.get_f64(i)?
+            if v >= min_inc && v <= max_inc {
+                out.push(true_val)
+            } else {
+                out.push(false_val)
+            }
+        }
+    }
+    let res = RasterBand.from_f32(band.index, band.width, band.height, move out, out_nodata)?
+    RasterBand { mask: .Some(out_mask), ..res }
+}
+
+/// Range-based reclassification; first matching rule wins, otherwise writes `default_val`.
+pub fn reclassify_band(
+    band: RasterBand,
+    rules: [ReclassRule],
+    default_val: f32,
+    out_nodata: geo_core.NoData,
+) -> RasterBand fails { geo_core.GeoError } {
+    let n = band.pixel_count()
+    let fill = nodata_fill_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let out_mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !band.is_valid_at(i)? {
+            out_mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let v = band.data.get_f64(i)?
+            let assigned = default_val
+            for k in 0..rules.len() {
+                if v >= rules[k].min_val && v <= rules[k].max_val {
+                    assigned = rules[k].out_val.to_f32()
+                    break
+                }
+            }
+            out.push(assigned)
+        }
+    }
+    let res = RasterBand.from_f32(band.index, band.width, band.height, move out, out_nodata)?
+    RasterBand { mask: .Some(out_mask), ..res }
+}
+
+/// Crops all bands of `r` to pixel window `win` and updates `AffineTransform` accurately.
+pub fn crop_window(r: Raster, win: geo_core.RasterWindow) -> Raster fails { geo_core.GeoError } {
+    win.validate_for(r.width, r.height)?
+    let new_gt = r.transform.for_window(win)
+    let bands = Vec.with_capacity<RasterBand>(r.bands.len())
+    for i in 0..r.bands.len() {
+        bands.push(r.bands[i].crop_window(win)?)
+    }
+    Raster {
+        width: win.width
+        height: win.height
+        transform: new_gt
+        crs: r.crs.clone()
+        bands
+        metadata: r.metadata.clone()
+    }
+}
+
+/// Clips `r` to the pixel window overlapping world `bounds`, updating `AffineTransform`.
+/// Fails `GeoError.OutOfBounds` if `bounds` does not intersect the raster's extent.
+pub fn clip_to_bbox(r: Raster, bounds: geo_core.BBox) -> Raster fails { geo_core.GeoError } {
+    let corners: [geo_core.Coord2D; 4] = [
+        r.transform.world_to_pixel(bounds.min_x, bounds.min_y)?,
+        r.transform.world_to_pixel(bounds.max_x, bounds.min_y)?,
+        r.transform.world_to_pixel(bounds.max_x, bounds.max_y)?,
+        r.transform.world_to_pixel(bounds.min_x, bounds.max_y)?,
+    ]
+    let min_c = corners[0].x
+    let max_c = corners[0].x
+    let min_r = corners[0].y
+    let max_r = corners[0].y
+    for i in 1..4 {
+        if corners[i].x < min_c { min_c = corners[i].x }
+        if corners[i].x > max_c { max_c = corners[i].x }
+        if corners[i].y < min_r { min_r = corners[i].y }
+        if corners[i].y > max_r { max_r = corners[i].y }
+    }
+    let c0_f = std.f64.max(0.0, std.f64.floor(min_c))
+    let r0_f = std.f64.max(0.0, std.f64.floor(min_r))
+    let c1_f = std.f64.min(r.width.to_f64(), std.f64.ceil(max_c))
+    let r1_f = std.f64.min(r.height.to_f64(), std.f64.ceil(max_r))
+    if c0_f >= c1_f || r0_f >= r1_f {
+        fail .OutOfBounds
+    }
+    let c0 = c0_f.to_u64()
+    let r0 = r0_f.to_u64()
+    let c1 = c1_f.to_u64()
+    let r1 = r1_f.to_u64()
+    let win = geo_core.RasterWindow.new(c0, r0, c1 - c0, r1 - r0)?
+    crop_window(r, win)?
+}
+
+/// Applies `mask` across every band of `r`, intersecting with any existing band masks.
+/// When `invert` is true, valid mask bits are flipped before masking.
+pub fn mask_raster(r: Raster, mask: geo_core.ValidityMask, invert: bool) -> Raster fails { geo_core.GeoError } {
+    let expected = geo_numeric.checked_mul_u64(r.width, r.height)?
+    if mask.len() != expected {
+        fail .GridMismatch
+    }
+    let effective = if invert { mask.invert() } else { mask.clone() }
+    let bands = Vec.with_capacity<RasterBand>(r.bands.len())
+    for i in 0..r.bands.len() {
+        let b = r.bands[i].clone()
+        let merged = if b.mask is .Some(existing) {
+            geo_core.ValidityMask.and_masks(existing, effective)?
+        } else {
+            effective.clone()
+        }
+        bands.push(RasterBand { mask: .Some(merged), ..b })
+    }
+    Raster {
+        width: r.width
+        height: r.height
+        transform: r.transform
+        crs: r.crs.clone()
+        bands
+        metadata: r.metadata.clone()
+    }
+}

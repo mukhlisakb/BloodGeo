@@ -1,0 +1,11 @@
+Package {
+    name: "poc_ffi"
+    version: "0.0.1"
+    caps: []
+    ffi: Ffi {
+        symbols: ["geo_c_haversine_m", "bloodgeo_poc_*"]
+        common: Link {
+            c_sources: ["native/geo_c_helper.c"]
+        }
+    }
+}

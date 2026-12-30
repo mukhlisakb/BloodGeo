@@ -1,0 +1,331 @@
+namespace geo_numeric
+
+/// Boundary handling policy for spatial convolutions and neighborhood filters.
+@derive(Copy, Eq, Show)
+pub enum BorderMode {
+    Clamp
+    NoData
+    Constant(f32)
+}
+
+/// Zero-allocation slice addition `out[i] = a[i] + b[i]` (`f32`).
+pub fn add_f32_into(a: [f32], b: [f32], mut out: [f32]) -> () fails { geo_core.GeoError } {
+    if a.len() != b.len() || a.len() != out.len() {
+        fail .GridMismatch
+    }
+    for i in 0..a.len() {
+        out[i] = a[i] + b[i]
+    }
+}
+
+/// Zero-allocation slice subtraction `out[i] = a[i] - b[i]` (`f32`).
+pub fn sub_f32_into(a: [f32], b: [f32], mut out: [f32]) -> () fails { geo_core.GeoError } {
+    if a.len() != b.len() || a.len() != out.len() {
+        fail .GridMismatch
+    }
+    for i in 0..a.len() {
+        out[i] = a[i] - b[i]
+    }
+}
+
+/// Zero-allocation slice multiplication `out[i] = a[i] * b[i]` (`f32`).
+pub fn mul_f32_into(a: [f32], b: [f32], mut out: [f32]) -> () fails { geo_core.GeoError } {
+    if a.len() != b.len() || a.len() != out.len() {
+        fail .GridMismatch
+    }
+    for i in 0..a.len() {
+        out[i] = a[i] * b[i]
+    }
+}
+
+/// Zero-allocation slice division `out[i] = a[i] / b[i]`, writing `div_zero_fill` when `b[i] == 0.0`.
+pub fn div_f32_into(a: [f32], b: [f32], div_zero_fill: f32, mut out: [f32]) -> () fails { geo_core.GeoError } {
+    if a.len() != b.len() || a.len() != out.len() {
+        fail .GridMismatch
+    }
+    for i in 0..a.len() {
+        let den = b[i]
+        if den == 0.0f32 {
+            out[i] = div_zero_fill
+        } else {
+            out[i] = a[i] / den
+        }
+    }
+}
+
+/// Zero-allocation fused multiply-add `out[i] = fma(a[i], scale, offset)` (`f32`).
+pub fn scale_offset_f32_into(a: [f32], scale: f32, offset: f32, mut out: [f32]) -> () fails { geo_core.GeoError } {
+    if a.len() != out.len() {
+        fail .GridMismatch
+    }
+    for i in 0..a.len() {
+        out[i] = std.f32.fma(a[i], scale, offset)
+    }
+}
+
+/// Zero-allocation clamp `out[i] = clamp(a[i], lo, hi)` preserving `NaN` (`f32`).
+pub fn clamp_f32_into(a: [f32], lo: f32, hi: f32, mut out: [f32]) -> () fails { geo_core.GeoError } {
+    if a.len() != out.len() {
+        fail .GridMismatch
+    }
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        fail .InvalidArgument
+    }
+    for i in 0..a.len() {
+        let v = a[i]
+        if v.is_nan() {
+            out[i] = v
+        } else if v < lo {
+            out[i] = lo
+        } else if v > hi {
+            out[i] = hi
+        } else {
+            out[i] = v
+        }
+    }
+}
+
+/// Zero-allocation `f64` element-wise ops.
+pub fn add_f64_into(a: [f64], b: [f64], mut out: [f64]) -> () fails { geo_core.GeoError } {
+    if a.len() != b.len() || a.len() != out.len() { fail .GridMismatch }
+    for i in 0..a.len() { out[i] = a[i] + b[i] }
+}
+
+pub fn sub_f64_into(a: [f64], b: [f64], mut out: [f64]) -> () fails { geo_core.GeoError } {
+    if a.len() != b.len() || a.len() != out.len() { fail .GridMismatch }
+    for i in 0..a.len() { out[i] = a[i] - b[i] }
+}
+
+pub fn mul_f64_into(a: [f64], b: [f64], mut out: [f64]) -> () fails { geo_core.GeoError } {
+    if a.len() != b.len() || a.len() != out.len() { fail .GridMismatch }
+    for i in 0..a.len() { out[i] = a[i] * b[i] }
+}
+
+pub fn div_f64_into(a: [f64], b: [f64], div_zero_fill: f64, mut out: [f64]) -> () fails { geo_core.GeoError } {
+    if a.len() != b.len() || a.len() != out.len() { fail .GridMismatch }
+    for i in 0..a.len() {
+        let den = b[i]
+        if den == 0.0 { out[i] = div_zero_fill } else { out[i] = a[i] / den }
+    }
+}
+
+/// Zero-allocation masked normalized difference `(a - b) / (a + b)` into preallocated `out`.
+/// Writes `out_nodata` whenever either input is NaN/nodata or `|a + b| <= eps`.
+pub fn normalized_diff_f32_into(
+    a: [f32],
+    b: [f32],
+    nodata_a: geo_core.NoData,
+    nodata_b: geo_core.NoData,
+    out_nodata: f32,
+    eps: f32,
+    mut out: [f32],
+) -> () fails { geo_core.GeoError } {
+    if a.len() != b.len() || a.len() != out.len() {
+        fail .GridMismatch
+    }
+    if eps < 0.0f32 || !eps.is_finite() {
+        fail .InvalidArgument
+    }
+    for i in 0..a.len() {
+        let av = a[i]
+        let bv = b[i]
+        if av.is_nan() || bv.is_nan() || nodata_a.matches_f32(av) || nodata_b.matches_f32(bv) {
+            out[i] = out_nodata
+        } else {
+            let den = av + bv
+            if den.abs() <= eps {
+                out[i] = out_nodata
+            } else {
+                out[i] = (av - bv) / den
+            }
+        }
+    }
+}
+
+priv fn nodata_fill_f32(nd: geo_core.NoData) -> f32 {
+    match nd {
+        .Float(v) => v.to_f32()
+        .Int(v) => v.to_f32()
+        .UInt(v) => v.to_f32()
+        .None => std.f32.NAN
+    }
+}
+
+/// Element-wise masked binary addition on `MaskedArray2D<f32>`, intersecting validity masks.
+pub fn masked_add_f32(a: MaskedArray2D<f32>, b: MaskedArray2D<f32>, out_nodata: geo_core.NoData) -> MaskedArray2D<f32> fails { geo_core.GeoError } {
+    if a.values.height() != b.values.height() || a.values.width() != b.values.width() {
+        fail .GridMismatch
+    }
+    let h = a.values.height()
+    let w = a.values.width()
+    let n = a.values.len()
+    let mask = geo_core.ValidityMask.and_masks(a.mask, b.mask)?
+    let fill = nodata_fill_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let av = a.values.data_view()
+    let bv = b.values.data_view()
+    for i in 0..n {
+        if mask.is_valid(i)? {
+            out.push(av[i] + bv[i])
+        } else {
+            out.push(fill)
+        }
+    }
+    let arr = Array2D.from_vec<f32>(h, w, move out)?
+    MaskedArray2D { values: arr, nodata: out_nodata, mask }
+}
+
+/// Element-wise masked binary division on `MaskedArray2D<f32>`; masks out zero denominators.
+pub fn masked_div_f32(a: MaskedArray2D<f32>, b: MaskedArray2D<f32>, out_nodata: geo_core.NoData) -> MaskedArray2D<f32> fails { geo_core.GeoError } {
+    if a.values.height() != b.values.height() || a.values.width() != b.values.width() {
+        fail .GridMismatch
+    }
+    let h = a.values.height()
+    let w = a.values.width()
+    let n = a.values.len()
+    let mask = geo_core.ValidityMask.and_masks(a.mask, b.mask)?
+    let fill = nodata_fill_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let av = a.values.data_view()
+    let bv = b.values.data_view()
+    for i in 0..n {
+        if mask.is_valid(i)? && bv[i] != 0.0f32 {
+            out.push(av[i] / bv[i])
+        } else {
+            mask.set_valid(i, false)?
+            out.push(fill)
+        }
+    }
+    let arr = Array2D.from_vec<f32>(h, w, move out)?
+    MaskedArray2D { values: arr, nodata: out_nodata, mask }
+}
+
+/// Broadcasts a 1D row vector (`len == a.width`) across every row of `a`: `out[r, c] = a[r, c] + row[c]`.
+pub fn add_row_broadcast_f64(a: Array2D<f64>, row: [f64]) -> Array2D<f64> fails { geo_core.GeoError } {
+    if row.len() != a.width() {
+        fail .GridMismatch
+    }
+    let h = a.height()
+    let w = a.width()
+    let src = a.data_view()
+    let out = Vec.with_capacity<f64>(a.len())
+    for r in 0..h {
+        let base = r * w
+        for c in 0..w {
+            out.push(src[base + c] + row[c])
+        }
+    }
+    Array2D.from_vec<f64>(h, w, move out)?
+}
+
+/// Broadcasts a 1D column vector (`len == a.height`) across every column of `a`: `out[r, c] = a[r, c] + col[r]`.
+pub fn add_col_broadcast_f64(a: Array2D<f64>, col: [f64]) -> Array2D<f64> fails { geo_core.GeoError } {
+    if col.len() != a.height() {
+        fail .GridMismatch
+    }
+    let h = a.height()
+    let w = a.width()
+    let src = a.data_view()
+    let out = Vec.with_capacity<f64>(a.len())
+    for r in 0..h {
+        let base = r * w
+        let cv = col[r]
+        for c in 0..w {
+            out.push(src[base + c] + cv)
+        }
+    }
+    Array2D.from_vec<f64>(h, w, move out)?
+}
+
+/// Standard 2D matrix multiplication `C = A * B` (`(m x k) * (k x n) -> (m x n)`).
+pub fn matmul_f64(a: Array2D<f64>, b: Array2D<f64>) -> Array2D<f64> fails { geo_core.GeoError } {
+    if a.width() != b.height() {
+        fail .GridMismatch
+    }
+    let m = a.height()
+    let k = a.width()
+    let n = b.width()
+    let av = a.data_view()
+    let bv = b.data_view()
+    let total = checked_mul_u64(m, n)?
+    let out = Vec.filled<f64>(total, 0.0)
+    // i-p-j loop ordering for cache-friendly row sweeps over B and C.
+    for i in 0..m {
+        let a_row = i * k
+        let c_row = i * n
+        for p in 0..k {
+            let aip = av[a_row + p]
+            let b_row = p * n
+            for j in 0..n {
+                out[c_row + j] = std.f64.fma(aip, bv[b_row + j], out[c_row + j])
+            }
+        }
+    }
+    Array2D.from_vec<f64>(m, n, move out)?
+}
+
+/// 3x3 spatial convolution on `Array2D<f32>` with explicit `BorderMode` and `NoData` propagation.
+/// Kernel is supplied in row-major order `[k00, k01, k02, k10, k11, k12, k20, k21, k22]`.
+pub fn convolve_3x3_f32(
+    src: Array2D<f32>,
+    kernel: [f32; 9],
+    nodata: geo_core.NoData,
+    border: BorderMode,
+) -> Array2D<f32> fails { geo_core.GeoError } {
+    let h = src.height()
+    let w = src.width()
+    let data = src.data_view()
+    let fill = nodata_fill_f32(nodata)
+    let out = Vec.with_capacity<f32>(src.len())
+
+    for r in 0..h {
+        for c in 0..w {
+            let center = data[r * w + c]
+            if center.is_nan() || nodata.matches_f32(center) {
+                out.push(fill)
+            } else {
+                let acc: f64 = 0.0
+                let invalid = false
+                for dr in 0..3 {
+                    for dc in 0..3 {
+                        if !invalid {
+                            let rr_i: i64 = r.to_i64() + dr.to_i64() - 1
+                            let cc_i: i64 = c.to_i64() + dc.to_i64() - 1
+                            let in_bounds = rr_i >= 0 && rr_i < h.to_i64() && cc_i >= 0 && cc_i < w.to_i64()
+                            let sample: f32 = if in_bounds {
+                                data[rr_i.to_u64() * w + cc_i.to_u64()]
+                            } else {
+                                match border {
+                                    .Clamp => {
+                                        let cr = std.num.clamp(rr_i, 0, h.to_i64() - 1).to_u64()
+                                        let cc = std.num.clamp(cc_i, 0, w.to_i64() - 1).to_u64()
+                                        data[cr * w + cc]
+                                    }
+                                    .Constant(cv) => cv
+                                    .NoData => {
+                                        invalid = true
+                                        0.0f32
+                                    }
+                                }
+                            }
+                            if !invalid {
+                                if sample.is_nan() || nodata.matches_f32(sample) {
+                                    invalid = true
+                                } else {
+                                    let kw = kernel[dr * 3 + dc].to_f64()
+                                    acc = std.f64.fma(sample.to_f64(), kw, acc)
+                                }
+                            }
+                        }
+                    }
+                }
+                if invalid {
+                    out.push(fill)
+                } else {
+                    out.push(acc.to_f32())
+                }
+            }
+        }
+    }
+    Array2D.from_vec<f32>(h, w, move out)?
+}

@@ -1,0 +1,66 @@
+namespace poc_core
+
+@derive(Copy, Eq, Show)
+pub enum TiffError {
+    Truncated
+    BadMagic
+    UnsupportedByteOrder
+    DecompressionFailed
+}
+
+@derive(Copy, Eq, Show)
+pub struct TiffHeader {
+    pub little_endian: bool
+    pub version: u16
+    pub first_ifd_offset: u32
+}
+
+/// Encodes a minimal Classic TIFF 6.0 little-endian header + 1-entry IFD.
+pub fn encode_minimal_tiff_header(ifd_offset: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    // "II" little-endian byte order
+    b.push_byte('I')
+    b.push_byte('I')
+    // Magic 42 (Classic TIFF)
+    b.push_u16_le(42)
+    b.push_u32_le(ifd_offset)
+    b.into_vec()
+}
+
+/// Decodes a Classic TIFF 6.0 header (II or MM) using zero-alloc std.bytes.Reader.
+pub fn decode_tiff_header(src: [u8]) -> TiffHeader fails { TiffError } {
+    let r = std.bytes.Reader.new(src)
+    let .Some(b0) = r.u8() else { fail .Truncated }
+    let .Some(b1) = r.u8() else { fail .Truncated }
+    let le = if b0 == 'I' && b1 == 'I' {
+        true
+    } else if b0 == 'M' && b1 == 'M' {
+        false
+    } else {
+        fail .UnsupportedByteOrder
+    }
+    let ver = if le {
+        let .Some(v) = r.u16_le() else { fail .Truncated }
+        v
+    } else {
+        let .Some(v) = r.u16_be() else { fail .Truncated }
+        v
+    }
+    if ver != 42 {
+        fail .BadMagic
+    }
+    let off = if le {
+        let .Some(o) = r.u32_le() else { fail .Truncated }
+        o
+    } else {
+        let .Some(o) = r.u32_be() else { fail .Truncated }
+        o
+    }
+    TiffHeader { little_endian: le, version: ver, first_ifd_offset: off }
+}
+
+/// Validates bounded zstd round-trip (decompression bomb protection via max_out).
+pub fn zstd_roundtrip(data: [u8], max_out: u64) -> Vec<u8> fails { TiffError } {
+    let compressed = std.compress.zstd.compress(data)
+    try { std.compress.zstd.decompress(compressed, max_out)? } catch { _ => fail .DecompressionFailed }
+}

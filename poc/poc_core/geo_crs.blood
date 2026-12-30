@@ -1,0 +1,121 @@
+namespace poc_core
+
+pub const WGS84_SEMIMAJOR_A: f64 = 6378137.0
+pub const WEB_MERCATOR_MAX_LAT: f64 = 85.05112877980659
+
+@derive(Copy, Eq, Show)
+pub enum GeoError {
+    InvalidCoordinate { reason: u32 }
+    EmptyGeometry
+    InvalidJson
+    OutOfBounds
+}
+
+@derive(Copy, Eq, Show)
+pub struct BBox {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+pub fn BBox.area(b: BBox) -> f64 {
+    if b.max_x < b.min_x || b.max_y < b.min_y {
+        0.0
+    } else {
+        (b.max_x - b.min_x) * (b.max_y - b.min_y)
+    }
+}
+
+pub fn BBox.intersects(a: BBox, b: BBox) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+/// GDAL-compatible 6-parameter 2D affine transform:
+/// X_world = c + a * col + b * row
+/// Y_world = f + d * col + e * row
+@derive(Copy, Eq, Show)
+pub struct AffineTransform {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+pub fn AffineTransform.pixel_to_world(t: AffineTransform, col: f64, row: f64) -> Coord2D {
+    Coord2D {
+        x: t.c + t.a * col + t.b * row
+        y: t.f + t.d * col + t.e * row
+    }
+}
+
+pub fn AffineTransform.world_to_pixel(t: AffineTransform, x: f64, y: f64) -> Coord2D fails { GeoError } {
+    let det = t.a * t.e - t.b * t.d
+    if det == 0.0 || det.is_nan() {
+        fail .InvalidCoordinate { reason: 1 }
+    }
+    let dx = x - t.c
+    let dy = y - t.f
+    Coord2D {
+        x: (t.e * dx - t.b * dy) / det
+        y: (t.a * dy - t.d * dx) / det
+    }
+}
+
+/// WGS84 (EPSG:4326, lon/lat degrees) -> Web Mercator (EPSG:3857, meters).
+pub fn wgs84_to_web_mercator(lon_deg: f64, lat_deg: f64) -> Coord2D fails { GeoError } {
+    if !lon_deg.is_finite() || !lat_deg.is_finite() {
+        fail .InvalidCoordinate { reason: 2 }
+    }
+    if lon_deg < -180.0 || lon_deg > 180.0 || lat_deg < -WEB_MERCATOR_MAX_LAT || lat_deg > WEB_MERCATOR_MAX_LAT {
+        fail .OutOfBounds
+    }
+    let deg2rad = std.f64.PI / 180.0
+    let x = WGS84_SEMIMAJOR_A * (lon_deg * deg2rad)
+    let lat_rad = lat_deg * deg2rad
+    let y = WGS84_SEMIMAJOR_A * std.f64.ln(std.f64.tan(std.f64.PI * 0.25 + lat_rad * 0.5))
+    Coord2D { x, y }
+}
+
+/// Web Mercator (EPSG:3857, meters) -> WGS84 (EPSG:4326, lon/lat degrees).
+pub fn web_mercator_to_wgs84(x: f64, y: f64) -> Coord2D fails { GeoError } {
+    if !x.is_finite() || !y.is_finite() {
+        fail .InvalidCoordinate { reason: 3 }
+    }
+    let rad2deg = 180.0 / std.f64.PI
+    let lon_deg = (x / WGS84_SEMIMAJOR_A) * rad2deg
+    let lat_deg = (2.0 * std.f64.atan(std.f64.exp(y / WGS84_SEMIMAJOR_A)) - std.f64.HALF_PI) * rad2deg
+    Coord2D { x: lon_deg, y: lat_deg }
+}
+
+/// Planar ring signed area via Shoelace formula (positive for CCW).
+pub fn ring_signed_area(pts: [Coord2D]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let j = if i + 1 == n { 0 } else { i + 1 }
+        sum = sum + (pts[i].x * pts[j].y - pts[j].x * pts[i].y)
+    }
+    0.5 * sum
+}
+
+/// Parses a GeoJSON Point {"type":"Point","coordinates":[x,y]} using zero-alloc std.json.Cursor.
+pub fn parse_geojson_point(bytes: [u8]) -> Coord2D fails { GeoError } {
+    let c = std.json.Cursor.new(bytes)
+    let typ = try { c.field("type")?.as_str()? } catch { _ => fail .InvalidJson }
+    if typ != "Point" {
+        fail .InvalidJson
+    }
+    let coords = try { c.field("coordinates")? } catch { _ => fail .InvalidJson }
+    let arr = coords
+    let first = try { arr.next_elem()? } catch { _ => fail .InvalidJson }
+    let .Some(xc) = first else { fail .InvalidJson }
+    let second = try { arr.next_elem()? } catch { _ => fail .InvalidJson }
+    let .Some(yc) = second else { fail .InvalidJson }
+    let x = try { xc.as_f64()? } catch { _ => fail .InvalidJson }
+    let y = try { yc.as_f64()? } catch { _ => fail .InvalidJson }
+    Coord2D { x, y }
+}

@@ -1,0 +1,160 @@
+namespace geo_numeric
+
+/// Contiguous row-major 2D strongly typed numerical array `(height, width)`.
+@derive(Eq, Show)
+pub struct Array2D<T> {
+    priv height: u64
+    priv width: u64
+    priv data: Vec<T>
+}
+
+pub fn Array2D.filled<T: std.Copy>(height: u64, width: u64, val: T) -> Array2D<T> fails { geo_core.GeoError } {
+    if height == 0 || width == 0 {
+        fail .InvalidDimensions
+    }
+    let total = checked_mul_u64(height, width)?
+    Array2D { height, width, data: Vec.filled<T>(total, val) }
+}
+
+pub fn Array2D.from_vec<T>(height: u64, width: u64, move data: Vec<T>) -> Array2D<T> fails { geo_core.GeoError } {
+    if height == 0 || width == 0 {
+        fail .InvalidDimensions
+    }
+    let total = checked_mul_u64(height, width)?
+    if data.len() != total {
+        fail .InvalidDimensions
+    }
+    Array2D { height, width, data }
+}
+
+pub fn Array2D.height<T>(a: Array2D<T>) -> u64 { a.height }
+pub fn Array2D.width<T>(a: Array2D<T>) -> u64 { a.width }
+pub fn Array2D.len<T>(a: Array2D<T>) -> u64 { a.data.len() }
+
+pub fn Array2D.get_copy<T: std.Copy>(a: Array2D<T>, row: u64, col: u64) -> T fails { geo_core.GeoError } {
+    if row >= a.height || col >= a.width {
+        fail .OutOfBounds
+    }
+    a.data[row * a.width + col]
+}
+
+pub fn Array2D.set<T>(mut a: Array2D<T>, row: u64, col: u64, move val: T) -> () fails { geo_core.GeoError } {
+    if row >= a.height || col >= a.width {
+        fail .OutOfBounds
+    }
+    a.data[row * a.width + col] = move val
+}
+
+pub fn Array2D.data_view<T>(a: Array2D<T>) -> [T] {
+    a.data.view_of()
+}
+
+pub fn Array2D.data_view_mut<T>(mut a: Array2D<T>) -> [T] {
+    a.data.view_of_mut()
+}
+
+pub fn Array2D.row_view<T>(a: Array2D<T>, row: u64) -> [T] fails { geo_core.GeoError } {
+    if row >= a.height {
+        fail .OutOfBounds
+    }
+    let start = row * a.width
+    a.data.view_of()[start..(start + a.width)]
+}
+
+pub fn Array2D.row_view_mut<T>(mut a: Array2D<T>, row: u64) -> [T] fails { geo_core.GeoError } {
+    if row >= a.height {
+        fail .OutOfBounds
+    }
+    let start = row * a.width
+    a.data.slice_mut(start, start + a.width)
+}
+
+/// Copies a rectangular `RasterWindow` out of `a` into a new contiguous `Array2D<T>`.
+pub fn Array2D.slice_window<T: std.Copy>(a: Array2D<T>, win: geo_core.RasterWindow) -> Array2D<T> fails { geo_core.GeoError } {
+    win.validate_for(a.width, a.height)?
+    let total = win.pixel_count()?
+    let out = Vec.with_capacity<T>(total)
+    for r in 0..win.height {
+        let src_start = (win.row_off + r) * a.width + win.col_off
+        for c in 0..win.width {
+            out.push(a.data[src_start + c].clone())
+        }
+    }
+    Array2D { height: win.height, width: win.width, data: out }
+}
+
+/// Contiguous band-sequential (BSQ) 3D numerical array `(bands, height, width)`.
+@derive(Eq, Show)
+pub struct Array3D<T> {
+    priv bands: u64
+    priv height: u64
+    priv width: u64
+    priv data: Vec<T>
+}
+
+pub fn Array3D.filled<T: std.Copy>(bands: u64, height: u64, width: u64, val: T) -> Array3D<T> fails { geo_core.GeoError } {
+    if bands == 0 || height == 0 || width == 0 {
+        fail .InvalidDimensions
+    }
+    let hw = checked_mul_u64(height, width)?
+    let total = checked_mul_u64(bands, hw)?
+    Array3D { bands, height, width, data: Vec.filled<T>(total, val) }
+}
+
+pub fn Array3D.bands<T>(a: Array3D<T>) -> u64 { a.bands }
+pub fn Array3D.height<T>(a: Array3D<T>) -> u64 { a.height }
+pub fn Array3D.width<T>(a: Array3D<T>) -> u64 { a.width }
+
+pub fn Array3D.band_view<T>(a: Array3D<T>, band: u64) -> [T] fails { geo_core.GeoError } {
+    if band >= a.bands {
+        fail .OutOfBounds
+    }
+    let plane = a.height * a.width
+    let start = band * plane
+    a.data.view_of()[start..(start + plane)]
+}
+
+pub fn Array3D.band_view_mut<T>(mut a: Array3D<T>, band: u64) -> [T] fails { geo_core.GeoError } {
+    if band >= a.bands {
+        fail .OutOfBounds
+    }
+    let plane = a.height * a.width
+    let start = band * plane
+    a.data.slice_mut(start, start + plane)
+}
+
+/// Masked 2D numerical array combining data values, explicit `NoData`, and a bit-packed `ValidityMask`.
+@derive(Eq, Show)
+pub struct MaskedArray2D<T> {
+    pub values: Array2D<T>
+    pub nodata: geo_core.NoData
+    pub mask: geo_core.ValidityMask
+}
+
+/// Builds a `MaskedArray2D<f32>` automatically masking `NaN` and matching `nodata` pixels.
+pub fn masked_f32_from_array(move values: Array2D<f32>, nodata: geo_core.NoData) -> MaskedArray2D<f32> fails { geo_core.GeoError } {
+    let n = values.len()
+    let mask = geo_core.ValidityMask.all_valid(n)
+    let raw = values.data_view()
+    for i in 0..n {
+        let v = raw[i]
+        if v.is_nan() || nodata.matches_f32(v) {
+            mask.set_valid(i, false)?
+        }
+    }
+    MaskedArray2D { values, nodata, mask }
+}
+
+/// Builds a `MaskedArray2D<f64>` automatically masking `NaN` and matching `nodata` pixels.
+pub fn masked_f64_from_array(move values: Array2D<f64>, nodata: geo_core.NoData) -> MaskedArray2D<f64> fails { geo_core.GeoError } {
+    let n = values.len()
+    let mask = geo_core.ValidityMask.all_valid(n)
+    let raw = values.data_view()
+    for i in 0..n {
+        let v = raw[i]
+        if v.is_nan() || nodata.matches_f64(v) {
+            mask.set_valid(i, false)?
+        }
+    }
+    MaskedArray2D { values, nodata, mask }
+}

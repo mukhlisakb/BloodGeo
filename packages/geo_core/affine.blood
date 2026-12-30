@@ -1,0 +1,159 @@
+namespace geo_core
+
+/// Near-singular determinant floor to guard against unstable inversion.
+pub const AFFINE_DET_EPS: f64 = 1e-30
+
+/// 2D affine geotransform (Rasterio/GDAL convention):
+///   x_world = c + a * col + b * row
+///   y_world = f + d * col + e * row
+/// Supports north-up, south-up, non-square pixels, and arbitrary rotation/shear.
+@derive(Copy, Eq, Show)
+pub struct AffineTransform {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+pub fn AffineTransform.new(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> AffineTransform fails { GeoError } {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() || !d.is_finite() || !e.is_finite() || !f.is_finite() {
+        fail .InvalidCoordinate
+    }
+    AffineTransform { a, b, c, d, e, f }
+}
+
+pub fn AffineTransform.identity() -> AffineTransform {
+    AffineTransform { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 }
+}
+
+/// Standard north-up geotransform (pixel_height > 0 yields e = -pixel_height).
+pub fn AffineTransform.north_up(origin_x: f64, origin_y: f64, pixel_width: f64, pixel_height: f64) -> AffineTransform fails { GeoError } {
+    if !origin_x.is_finite() || !origin_y.is_finite() || !pixel_width.is_finite() || !pixel_height.is_finite() {
+        fail .InvalidCoordinate
+    }
+    if pixel_width <= 0.0 || pixel_height <= 0.0 {
+        fail .InvalidArgument
+    }
+    AffineTransform { a: pixel_width, b: 0.0, c: origin_x, d: 0.0, e: -pixel_height, f: origin_y }
+}
+
+/// Constructs a north-up geotransform spanning `bounds` across `width` x `height` pixels.
+pub fn AffineTransform.from_bounds(bounds: BBox, width: u64, height: u64) -> AffineTransform fails { GeoError } {
+    if width == 0 || height == 0 {
+        fail .InvalidDimensions
+    }
+    let pw = bounds.width() / width.to_f64()
+    let ph = bounds.height() / height.to_f64()
+    if pw <= 0.0 || ph <= 0.0 {
+        fail .InvalidExtent
+    }
+    AffineTransform { a: pw, b: 0.0, c: bounds.min_x, d: 0.0, e: -ph, f: bounds.max_y }
+}
+
+/// Constructs from GDAL's 6-element array `[c, a, b, f, d, e]`.
+pub fn AffineTransform.from_gdal(gt: [f64; 6]) -> AffineTransform fails { GeoError } {
+    AffineTransform.new(gt[1], gt[2], gt[0], gt[4], gt[5], gt[3])?
+}
+
+/// Converts to GDAL's 6-element array `[c, a, b, f, d, e]`.
+pub fn AffineTransform.to_gdal(t: AffineTransform) -> [f64; 6] {
+    [t.c, t.a, t.b, t.f, t.d, t.e]
+}
+
+pub fn AffineTransform.determinant(t: AffineTransform) -> f64 {
+    t.a * t.e - t.b * t.d
+}
+
+pub fn AffineTransform.is_rotated(t: AffineTransform) -> bool {
+    t.b != 0.0 || t.d != 0.0
+}
+
+pub fn AffineTransform.is_north_up(t: AffineTransform) -> bool {
+    t.b == 0.0 && t.d == 0.0 && t.a > 0.0 && t.e < 0.0
+}
+
+/// Spatial pixel resolution `(res_x, res_y)` invariant to rotation.
+pub fn AffineTransform.resolution(t: AffineTransform) -> (f64, f64) {
+    (std.f64.hypot(t.a, t.d), std.f64.hypot(t.b, t.e))
+}
+
+/// Maps pixel corner `(col, row)` to world coordinates `(x, y)`.
+pub fn AffineTransform.pixel_to_world(t: AffineTransform, col: f64, row: f64) -> Coord2D {
+    Coord2D {
+        x: t.c + t.a * col + t.b * row
+        y: t.f + t.d * col + t.e * row
+    }
+}
+
+/// Maps pixel center `(col + 0.5, row + 0.5)` to world coordinates `(x, y)`.
+pub fn AffineTransform.pixel_center_to_world(t: AffineTransform, col: u64, row: u64) -> Coord2D {
+    t.pixel_to_world(col.to_f64() + 0.5, row.to_f64() + 0.5)
+}
+
+/// Maps world coordinates `(x, y)` to continuous pixel coordinates `(col, row)`.
+pub fn AffineTransform.world_to_pixel(t: AffineTransform, x: f64, y: f64) -> Coord2D fails { GeoError } {
+    if !x.is_finite() || !y.is_finite() {
+        fail .InvalidCoordinate
+    }
+    let det = t.determinant()
+    if !det.is_finite() || det.abs() < AFFINE_DET_EPS {
+        fail .SingularTransform
+    }
+    let dx = x - t.c
+    let dy = y - t.f
+    Coord2D {
+        x: (t.e * dx - t.b * dy) / det
+        y: (t.a * dy - t.d * dx) / det
+    }
+}
+
+/// Returns the inverse affine transform (`T^-1`).
+pub fn AffineTransform.invert(t: AffineTransform) -> AffineTransform fails { GeoError } {
+    let det = t.determinant()
+    if !det.is_finite() || det.abs() < AFFINE_DET_EPS {
+        fail .SingularTransform
+    }
+    let inv_a = t.e / det
+    let inv_b = -t.b / det
+    let inv_d = -t.d / det
+    let inv_e = t.a / det
+    let inv_c = -(inv_a * t.c + inv_b * t.f)
+    let inv_f = -(inv_d * t.c + inv_e * t.f)
+    AffineTransform { a: inv_a, b: inv_b, c: inv_c, d: inv_d, e: inv_e, f: inv_f }
+}
+
+/// Composes `lhs * rhs` (applies `rhs` first, then `lhs`).
+pub fn AffineTransform.compose(lhs: AffineTransform, rhs: AffineTransform) -> AffineTransform {
+    AffineTransform {
+        a: lhs.a * rhs.a + lhs.b * rhs.d
+        b: lhs.a * rhs.b + lhs.b * rhs.e
+        c: lhs.a * rhs.c + lhs.b * rhs.f + lhs.c
+        d: lhs.d * rhs.a + lhs.e * rhs.d
+        e: lhs.d * rhs.b + lhs.e * rhs.e
+        f: lhs.d * rhs.c + lhs.e * rhs.f + lhs.f
+    }
+}
+
+/// Computes the world transform for a sub-window offset `(win.col_off, win.row_off)`.
+pub fn AffineTransform.for_window(t: AffineTransform, win: RasterWindow) -> AffineTransform {
+    let origin = t.pixel_to_world(win.col_off.to_f64(), win.row_off.to_f64())
+    AffineTransform { a: t.a, b: t.b, c: origin.x, d: t.d, e: t.e, f: origin.y }
+}
+
+/// Computes the axis-aligned world bounding box covering all 4 corners of a `width x height` raster.
+pub fn AffineTransform.bounds_for_size(t: AffineTransform, width: u64, height: u64) -> BBox fails { GeoError } {
+    if width == 0 || height == 0 {
+        fail .InvalidDimensions
+    }
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let p0 = t.pixel_to_world(0.0, 0.0)
+    let p1 = t.pixel_to_world(w, 0.0)
+    let p2 = t.pixel_to_world(w, h)
+    let p3 = t.pixel_to_world(0.0, h)
+    let corners: [Coord2D; 4] = [p0, p1, p2, p3]
+    let .Some(bb) = BBox.from_coords(corners)? else { fail .InvalidExtent }
+    bb
+}

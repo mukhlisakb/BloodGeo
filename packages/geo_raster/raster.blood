@@ -1,0 +1,357 @@
+namespace geo_raster
+
+/// A single 2D geospatial raster band with typed sample storage, NoData sentinel,
+/// optional 1-bit validity mask, radiometric scale/offset, and metadata.
+pub struct RasterBand {
+    pub index: u32
+    pub width: u64
+    pub height: u64
+    pub data: geo_numeric.TypedBuffer
+    pub nodata: geo_core.NoData
+    pub mask: Option<geo_core.ValidityMask>
+    pub color_interp: geo_core.ColorInterp
+    pub scale: f64
+    pub offset: f64
+    pub metadata: geo_core.Metadata
+}
+
+pub fn RasterBand.new(
+    index: u32,
+    width: u64,
+    height: u64,
+    move data: geo_numeric.TypedBuffer,
+    nodata: geo_core.NoData,
+) -> RasterBand fails { geo_core.GeoError } {
+    if width == 0 || height == 0 {
+        fail .InvalidDimensions
+    }
+    let expected = geo_numeric.checked_mul_u64(width, height)?
+    if data.len() != expected {
+        fail .InvalidDimensions
+    }
+    RasterBand {
+        index
+        width
+        height
+        data
+        nodata
+        mask: .None
+        color_interp: .Undefined
+        scale: 1.0
+        offset: 0.0
+        metadata: geo_core.Metadata.new()
+    }
+}
+
+pub fn RasterBand.from_f32(
+    index: u32,
+    width: u64,
+    height: u64,
+    move values: Vec<f32>,
+    nodata: geo_core.NoData,
+) -> RasterBand fails { geo_core.GeoError } {
+    RasterBand.new(index, width, height, .F32(move values), nodata)?
+}
+
+pub fn RasterBand.from_f64(
+    index: u32,
+    width: u64,
+    height: u64,
+    move values: Vec<f64>,
+    nodata: geo_core.NoData,
+) -> RasterBand fails { geo_core.GeoError } {
+    RasterBand.new(index, width, height, .F64(move values), nodata)?
+}
+
+pub fn RasterBand.dtype(b: RasterBand) -> geo_core.DType {
+    b.data.dtype()
+}
+
+pub fn RasterBand.pixel_count(b: RasterBand) -> u64 {
+    b.data.len()
+}
+
+/// Returns true iff pixel `idx` is neither masked out nor matching `nodata` nor non-finite.
+pub fn RasterBand.is_valid_at(b: RasterBand, idx: u64) -> bool fails { geo_core.GeoError } {
+    if idx >= b.data.len() {
+        fail .OutOfBounds
+    }
+    if b.mask is .Some(m) {
+        if !m.is_valid(idx)? {
+            return false
+        }
+    }
+    let v = b.data.get_f64(idx)?
+    v.is_finite() && !b.nodata.matches_f64(v)
+}
+
+pub fn RasterBand.get_f64(b: RasterBand, row: u64, col: u64) -> f64 fails { geo_core.GeoError } {
+    if row >= b.height || col >= b.width {
+        fail .OutOfBounds
+    }
+    b.data.get_f64(row * b.width + col)?
+}
+
+/// Reads pixel `(row, col)` as `Option<f64>` returning `.None` if masked, NaN/Inf, or NoData.
+pub fn RasterBand.get_valid_f64(b: RasterBand, row: u64, col: u64) -> Option<f64> fails { geo_core.GeoError } {
+    if row >= b.height || col >= b.width {
+        fail .OutOfBounds
+    }
+    let idx = row * b.width + col
+    if b.mask is .Some(m) {
+        if !m.is_valid(idx)? {
+            return .None
+        }
+    }
+    let v = b.data.get_f64(idx)?
+    if !v.is_finite() || b.nodata.matches_f64(v) {
+        .None
+    } else {
+        .Some(v)
+    }
+}
+
+/// Extracts a rectangular sub-window out of `b`, slicing both data and validity mask cleanly.
+pub fn RasterBand.crop_window(b: RasterBand, win: geo_core.RasterWindow) -> RasterBand fails { geo_core.GeoError } {
+    win.validate_for(b.width, b.height)?
+    let total = win.pixel_count()?
+    let cropped_data: geo_numeric.TypedBuffer = match b.data {
+        .U8(v) => {
+            let out = Vec.with_capacity<u8>(total)
+            for r in 0..win.height {
+                let s = (win.row_off + r) * b.width + win.col_off
+                for c in 0..win.width { out.push(v[s + c]) }
+            }
+            .U8(out)
+        }
+        .I8(v) => {
+            let out = Vec.with_capacity<i8>(total)
+            for r in 0..win.height {
+                let s = (win.row_off + r) * b.width + win.col_off
+                for c in 0..win.width { out.push(v[s + c]) }
+            }
+            .I8(out)
+        }
+        .U16(v) => {
+            let out = Vec.with_capacity<u16>(total)
+            for r in 0..win.height {
+                let s = (win.row_off + r) * b.width + win.col_off
+                for c in 0..win.width { out.push(v[s + c]) }
+            }
+            .U16(out)
+        }
+        .I16(v) => {
+            let out = Vec.with_capacity<i16>(total)
+            for r in 0..win.height {
+                let s = (win.row_off + r) * b.width + win.col_off
+                for c in 0..win.width { out.push(v[s + c]) }
+            }
+            .I16(out)
+        }
+        .U32(v) => {
+            let out = Vec.with_capacity<u32>(total)
+            for r in 0..win.height {
+                let s = (win.row_off + r) * b.width + win.col_off
+                for c in 0..win.width { out.push(v[s + c]) }
+            }
+            .U32(out)
+        }
+        .I32(v) => {
+            let out = Vec.with_capacity<i32>(total)
+            for r in 0..win.height {
+                let s = (win.row_off + r) * b.width + win.col_off
+                for c in 0..win.width { out.push(v[s + c]) }
+            }
+            .I32(out)
+        }
+        .U64(v) => {
+            let out = Vec.with_capacity<u64>(total)
+            for r in 0..win.height {
+                let s = (win.row_off + r) * b.width + win.col_off
+                for c in 0..win.width { out.push(v[s + c]) }
+            }
+            .U64(out)
+        }
+        .I64(v) => {
+            let out = Vec.with_capacity<i64>(total)
+            for r in 0..win.height {
+                let s = (win.row_off + r) * b.width + win.col_off
+                for c in 0..win.width { out.push(v[s + c]) }
+            }
+            .I64(out)
+        }
+        .F32(v) => {
+            let out = Vec.with_capacity<f32>(total)
+            for r in 0..win.height {
+                let s = (win.row_off + r) * b.width + win.col_off
+                for c in 0..win.width { out.push(v[s + c]) }
+            }
+            .F32(out)
+        }
+        .F64(v) => {
+            let out = Vec.with_capacity<f64>(total)
+            for r in 0..win.height {
+                let s = (win.row_off + r) * b.width + win.col_off
+                for c in 0..win.width { out.push(v[s + c]) }
+            }
+            .F64(out)
+        }
+    }
+    let cropped_mask: Option<geo_core.ValidityMask> = if b.mask is .Some(m) {
+        let nm = geo_core.ValidityMask.all_valid(total)
+        let dst_idx: u64 = 0
+        for r in 0..win.height {
+            let src_row = (win.row_off + r) * b.width + win.col_off
+            for c in 0..win.width {
+                if !m.is_valid(src_row + c)? {
+                    nm.set_valid(dst_idx, false)?
+                }
+                dst_idx += 1
+            }
+        }
+        .Some(nm)
+    } else {
+        .None
+    }
+    RasterBand {
+        index: b.index
+        width: win.width
+        height: win.height
+        data: cropped_data
+        nodata: b.nodata
+        mask: cropped_mask
+        color_interp: b.color_interp
+        scale: b.scale
+        offset: b.offset
+        metadata: b.metadata.clone()
+    }
+}
+
+/// In-memory multiband geospatial raster with explicit transform, CRS, and metadata.
+pub struct Raster {
+    pub width: u64
+    pub height: u64
+    pub transform: geo_core.AffineTransform
+    pub crs: geo_core.Crs
+    pub bands: Vec<RasterBand>
+    pub metadata: geo_core.Metadata
+}
+
+pub fn Raster.new(
+    width: u64,
+    height: u64,
+    transform: geo_core.AffineTransform,
+    move crs: geo_core.Crs,
+    move bands: Vec<RasterBand>,
+) -> Raster fails { geo_core.GeoError } {
+    if width == 0 || height == 0 || bands.is_empty() {
+        fail .InvalidDimensions
+    }
+    for i in 0..bands.len() {
+        if bands[i].width != width || bands[i].height != height {
+            fail .GridMismatch
+        }
+    }
+    Raster {
+        width
+        height
+        transform
+        crs
+        bands
+        metadata: geo_core.Metadata.new()
+    }
+}
+
+pub fn Raster.single_band(
+    transform: geo_core.AffineTransform,
+    move crs: geo_core.Crs,
+    move band: RasterBand,
+) -> Raster fails { geo_core.GeoError } {
+    let w = band.width
+    let h = band.height
+    let bands = Vec.with_capacity<RasterBand>(1)
+    bands.push(move band)
+    Raster.new(w, h, transform, move crs, move bands)?
+}
+
+pub fn Raster.band_count(r: Raster) -> u64 {
+    r.bands.len()
+}
+
+pub fn Raster.bounds(r: Raster) -> geo_core.BBox fails { geo_core.GeoError } {
+    r.transform.bounds_for_size(r.width, r.height)?
+}
+
+pub fn Raster.pixel_to_world(r: Raster, col: f64, row: f64) -> geo_core.Coord2D {
+    r.transform.pixel_to_world(col, row)
+}
+
+pub fn Raster.world_to_pixel(r: Raster, x: f64, y: f64) -> geo_core.Coord2D fails { geo_core.GeoError } {
+    r.transform.world_to_pixel(x, y)?
+}
+
+/// Checks whether two rasters share identical dimensions, transform, and compatible CRS.
+pub fn Raster.grid_matches(a: Raster, b: Raster) -> bool {
+    a.width == b.width
+        && a.height == b.height
+        && a.transform == b.transform
+        && geo_core.Crs.is_compatible(a.crs, b.crs)
+}
+
+/// Selects a subset of bands by 0-based index, renumbering output bands 1..k.
+pub fn Raster.select_bands(r: Raster, indices: [u64]) -> Raster fails { geo_core.GeoError } {
+    if indices.is_empty() {
+        fail .InvalidArgument
+    }
+    let out = Vec.with_capacity<RasterBand>(indices.len())
+    for i in 0..indices.len() {
+        let idx = indices[i]
+        if idx >= r.bands.len() {
+            fail .OutOfBounds
+        }
+        let cloned = r.bands[idx].clone()
+        out.push(RasterBand { index: (i + 1).to_u32(), ..cloned })
+    }
+    Raster {
+        width: r.width
+        height: r.height
+        transform: r.transform
+        crs: r.crs.clone()
+        bands: out
+        metadata: r.metadata.clone()
+    }
+}
+
+/// Stacks multiple single-band rasters into one multiband raster after validating grid alignment.
+pub fn stack_rasters(rasters: [Raster]) -> Raster fails { geo_core.GeoError } {
+    if rasters.is_empty() {
+        fail .InvalidArgument
+    }
+    let first_w = rasters[0].width
+    let first_h = rasters[0].height
+    let first_gt = rasters[0].transform
+    let total_bands: u64 = 0
+    for i in 0..rasters.len() {
+        if !Raster.grid_matches(rasters[0], rasters[i]) {
+            fail .GridMismatch
+        }
+        total_bands += rasters[i].bands.len()
+    }
+    let out = Vec.with_capacity<RasterBand>(total_bands)
+    let next_idx: u32 = 1
+    for i in 0..rasters.len() {
+        for j in 0..rasters[i].bands.len() {
+            let b = rasters[i].bands[j].clone()
+            out.push(RasterBand { index: next_idx, ..b })
+            next_idx += 1
+        }
+    }
+    Raster {
+        width: first_w
+        height: first_h
+        transform: first_gt
+        crs: rasters[0].crs.clone()
+        bands: out
+        metadata: rasters[0].metadata.clone()
+    }
+}

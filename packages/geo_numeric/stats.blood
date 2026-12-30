@@ -1,0 +1,345 @@
+namespace geo_numeric
+
+/// Deterministic single-pass Welford/Chan + Neumaier compensated statistics accumulator.
+/// Supports associative merging of per-tile partial accumulators in ascending tile order
+/// so parallel tiled reductions match single-threaded results deterministically.
+@derive(Copy, Eq, Show)
+pub struct StatsAccumulator {
+    pub count: u64
+    pub nodata_count: u64
+    pub min_val: f64
+    pub max_val: f64
+    pub sum: f64
+    pub sum_comp: f64
+    pub mean: f64
+    pub m2: f64
+}
+
+pub fn StatsAccumulator.new() -> StatsAccumulator {
+    StatsAccumulator {
+        count: 0
+        nodata_count: 0
+        min_val: std.f64.INFINITY
+        max_val: std.f64.NEG_INFINITY
+        sum: 0.0
+        sum_comp: 0.0
+        mean: 0.0
+        m2: 0.0
+    }
+}
+
+pub fn StatsAccumulator.push(mut acc: StatsAccumulator, x: f64) {
+    if !x.is_finite() {
+        acc.nodata_count += 1
+        return
+    }
+    // Neumaier compensated summation for high precision on large rasters.
+    let t = acc.sum + x
+    if acc.sum.abs() >= x.abs() {
+        acc.sum_comp = acc.sum_comp + ((acc.sum - t) + x)
+    } else {
+        acc.sum_comp = acc.sum_comp + ((x - t) + acc.sum)
+    }
+    acc.sum = t
+
+    if acc.count == 0 {
+        acc.min_val = x
+        acc.max_val = x
+        acc.count = 1
+        acc.mean = x
+        acc.m2 = 0.0
+    } else {
+        if x < acc.min_val { acc.min_val = x }
+        if x > acc.max_val { acc.max_val = x }
+        acc.count += 1
+        let delta = x - acc.mean
+        acc.mean = acc.mean + delta / acc.count.to_f64()
+        let delta2 = x - acc.mean
+        acc.m2 = acc.m2 + delta * delta2
+    }
+}
+
+pub fn StatsAccumulator.push_nodata(mut acc: StatsAccumulator) {
+    acc.nodata_count += 1
+}
+
+/// Chan's parallel variance merge: combines two partial accumulators accurately.
+pub fn StatsAccumulator.merge(a: StatsAccumulator, b: StatsAccumulator) -> StatsAccumulator {
+    if a.count == 0 {
+        return StatsAccumulator { nodata_count: a.nodata_count + b.nodata_count, ..b }
+    }
+    if b.count == 0 {
+        return StatsAccumulator { nodata_count: a.nodata_count + b.nodata_count, ..a }
+    }
+    let na = a.count.to_f64()
+    let nb = b.count.to_f64()
+    let n_total = a.count + b.count
+    let nt = n_total.to_f64()
+    let delta = b.mean - a.mean
+    let mean = a.mean + delta * (nb / nt)
+    let m2 = a.m2 + b.m2 + delta * delta * (na * nb / nt)
+    let total_sum = (a.sum + b.sum) + (a.sum_comp + b.sum_comp)
+    StatsAccumulator {
+        count: n_total
+        nodata_count: a.nodata_count + b.nodata_count
+        min_val: std.f64.min(a.min_val, b.min_val)
+        max_val: std.f64.max(a.max_val, b.max_val)
+        sum: total_sum
+        sum_comp: 0.0
+        mean
+        m2
+    }
+}
+
+/// Summary descriptive statistics over valid (non-NoData, finite) samples.
+@derive(Eq, Show)
+pub struct SummaryStats {
+    pub count: u64
+    pub nodata_count: u64
+    pub min: f64
+    pub max: f64
+    pub sum: f64
+    pub mean: f64
+    pub variance_pop: f64
+    pub variance_sample: f64
+    pub std_pop: f64
+    pub std_sample: f64
+}
+
+pub fn StatsAccumulator.finalize(acc: StatsAccumulator) -> Option<SummaryStats> {
+    if acc.count == 0 {
+        return .None
+    }
+    let n = acc.count.to_f64()
+    let var_pop = if acc.m2 < 0.0 { 0.0 } else { acc.m2 / n }
+    let var_sample = if acc.count > 1 {
+        let vs = acc.m2 / (acc.count - 1).to_f64()
+        if vs < 0.0 { 0.0 } else { vs }
+    } else {
+        0.0
+    }
+    .Some(SummaryStats {
+        count: acc.count
+        nodata_count: acc.nodata_count
+        min: acc.min_val
+        max: acc.max_val
+        sum: acc.sum + acc.sum_comp
+        mean: acc.mean
+        variance_pop: var_pop
+        variance_sample: var_sample
+        std_pop: std.f64.sqrt(var_pop)
+        std_sample: std.f64.sqrt(var_sample)
+    })
+}
+
+pub fn stats_f64(data: [f64], nodata: geo_core.NoData) -> Option<SummaryStats> {
+    let acc = StatsAccumulator.new()
+    for i in 0..data.len() {
+        let v = data[i]
+        if v.is_nan() || !v.is_finite() || nodata.matches_f64(v) {
+            acc.push_nodata()
+        } else {
+            acc.push(v)
+        }
+    }
+    acc.finalize()
+}
+
+pub fn stats_f32(data: [f32], nodata: geo_core.NoData) -> Option<SummaryStats> {
+    let acc = StatsAccumulator.new()
+    for i in 0..data.len() {
+        let v = data[i]
+        if v.is_nan() || !v.is_finite() || nodata.matches_f32(v) {
+            acc.push_nodata()
+        } else {
+            acc.push(v.to_f64())
+        }
+    }
+    acc.finalize()
+}
+
+pub fn stats_masked_f32(arr: MaskedArray2D<f32>) -> Option<SummaryStats> fails { geo_core.GeoError } {
+    let acc = StatsAccumulator.new()
+    let data = arr.values.data_view()
+    for i in 0..data.len() {
+        if arr.mask.is_valid(i)? {
+            let v = data[i]
+            if v.is_finite() {
+                acc.push(v.to_f64())
+            } else {
+                acc.push_nodata()
+            }
+        } else {
+            acc.push_nodata()
+        }
+    }
+    acc.finalize()
+}
+
+pub fn stats_masked_f64(arr: MaskedArray2D<f64>) -> Option<SummaryStats> fails { geo_core.GeoError } {
+    let acc = StatsAccumulator.new()
+    let data = arr.values.data_view()
+    for i in 0..data.len() {
+        if arr.mask.is_valid(i)? {
+            let v = data[i]
+            if v.is_finite() {
+                acc.push(v)
+            } else {
+                acc.push_nodata()
+            }
+        } else {
+            acc.push_nodata()
+        }
+    }
+    acc.finalize()
+}
+
+/// Fixed-width bin histogram matching NumPy's `[edge_i, edge_{i+1})` convention
+/// with the final bin closed on the right `[edge_{k-1}, max_val]`.
+@derive(Eq, Show)
+pub struct Histogram {
+    pub min_val: f64
+    pub max_val: f64
+    pub counts: Vec<u64>
+    pub underflow: u64
+    pub overflow: u64
+}
+
+pub fn histogram_f64(data: [f64], bins: u32, min_val: f64, max_val: f64, nodata: geo_core.NoData) -> Histogram fails { geo_core.GeoError } {
+    if bins == 0 || !min_val.is_finite() || !max_val.is_finite() || max_val <= min_val {
+        fail .InvalidArgument
+    }
+    let nb = bins.to_u64()
+    let counts = Vec.filled<u64>(nb, 0)
+    let underflow: u64 = 0
+    let overflow: u64 = 0
+    let span = max_val - min_val
+    let scale = nb.to_f64() / span
+    for i in 0..data.len() {
+        let v = data[i]
+        if v.is_finite() && !nodata.matches_f64(v) {
+            if v < min_val {
+                underflow += 1
+            } else if v > max_val {
+                overflow += 1
+            } else if v == max_val {
+                counts[nb - 1] += 1
+            } else {
+                let raw_idx = std.f64.floor((v - min_val) * scale).to_u64()
+                let idx = if raw_idx >= nb { nb - 1 } else { raw_idx }
+                counts[idx] += 1
+            }
+        }
+    }
+    Histogram { min_val, max_val, counts, underflow, overflow }
+}
+
+pub fn histogram_f32(data: [f32], bins: u32, min_val: f64, max_val: f64, nodata: geo_core.NoData) -> Histogram fails { geo_core.GeoError } {
+    if bins == 0 || !min_val.is_finite() || !max_val.is_finite() || max_val <= min_val {
+        fail .InvalidArgument
+    }
+    let nb = bins.to_u64()
+    let counts = Vec.filled<u64>(nb, 0)
+    let underflow: u64 = 0
+    let overflow: u64 = 0
+    let span = max_val - min_val
+    let scale = nb.to_f64() / span
+    for i in 0..data.len() {
+        let vf = data[i]
+        if vf.is_finite() && !nodata.matches_f32(vf) {
+            let v = vf.to_f64()
+            if v < min_val {
+                underflow += 1
+            } else if v > max_val {
+                overflow += 1
+            } else if v == max_val {
+                counts[nb - 1] += 1
+            } else {
+                let raw_idx = std.f64.floor((v - min_val) * scale).to_u64()
+                let idx = if raw_idx >= nb { nb - 1 } else { raw_idx }
+                counts[idx] += 1
+            }
+        }
+    }
+    Histogram { min_val, max_val, counts, underflow, overflow }
+}
+
+priv fn cmp_f64_total(a: f64, b: f64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Computes the exact linear-interpolated percentile `q` in `[0.0, 100.0]`
+/// matching `numpy.percentile(..., method="linear")` over valid finite samples.
+pub fn percentile_f64(data: [f64], q: f64, nodata: geo_core.NoData) -> Option<f64> fails { geo_core.GeoError } {
+    if !q.is_finite() || q < 0.0 || q > 100.0 {
+        fail .InvalidArgument
+    }
+    let valid = Vec.with_capacity<f64>(data.len())
+    for i in 0..data.len() {
+        let v = data[i]
+        if v.is_finite() && !nodata.matches_f64(v) {
+            valid.push(v)
+        }
+    }
+    let n = valid.len()
+    if n == 0 {
+        return .None
+    }
+    if n == 1 {
+        return .Some(valid[0])
+    }
+    valid.sort_by { a, b => cmp_f64_total(a, b) }
+    let pos = (q / 100.0) * (n - 1).to_f64()
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = std.f64.ceil(pos).to_u64()
+    if lo == hi {
+        .Some(valid[lo])
+    } else {
+        let frac = pos - lo.to_f64()
+        .Some(valid[lo] + frac * (valid[hi] - valid[lo]))
+    }
+}
+
+pub fn median_f64(data: [f64], nodata: geo_core.NoData) -> Option<f64> fails { geo_core.GeoError } {
+    percentile_f64(data, 50.0, nodata)?
+}
+
+pub fn percentile_f32(data: [f32], q: f64, nodata: geo_core.NoData) -> Option<f64> fails { geo_core.GeoError } {
+    if !q.is_finite() || q < 0.0 || q > 100.0 {
+        fail .InvalidArgument
+    }
+    let valid = Vec.with_capacity<f64>(data.len())
+    for i in 0..data.len() {
+        let v = data[i]
+        if v.is_finite() && !nodata.matches_f32(v) {
+            valid.push(v.to_f64())
+        }
+    }
+    let n = valid.len()
+    if n == 0 {
+        return .None
+    }
+    if n == 1 {
+        return .Some(valid[0])
+    }
+    valid.sort_by { a, b => cmp_f64_total(a, b) }
+    let pos = (q / 100.0) * (n - 1).to_f64()
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = std.f64.ceil(pos).to_u64()
+    if lo == hi {
+        .Some(valid[lo])
+    } else {
+        let frac = pos - lo.to_f64()
+        .Some(valid[lo] + frac * (valid[hi] - valid[lo]))
+    }
+}
+
+pub fn median_f32(data: [f32], nodata: geo_core.NoData) -> Option<f64> fails { geo_core.GeoError } {
+    percentile_f32(data, 50.0, nodata)?
+}

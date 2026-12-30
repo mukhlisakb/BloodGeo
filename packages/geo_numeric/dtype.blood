@@ -1,0 +1,172 @@
+namespace geo_numeric
+
+/// Lossless type-promotion rule across all 10 geospatial numerical dtypes.
+/// Never silently narrows or discards signedness; integer + float promotes to Float64 when
+/// Float32 cannot represent the full integer precision (32-bit and 64-bit integers).
+pub fn promote_dtype(a: geo_core.DType, b: geo_core.DType) -> geo_core.DType {
+    if a == b {
+        return a
+    }
+    // Float64 absorbs everything.
+    if a is .Float64 || b is .Float64 {
+        return .Float64
+    }
+    // Float32 + narrow int (<=16 bit) fits losslessly in Float32; >=32-bit int promotes to Float64.
+    if a is .Float32 || b is .Float32 {
+        let other = if a is .Float32 { b } else { a }
+        return match other {
+            .UInt8 | .Int8 | .UInt16 | .Int16 => .Float32
+            _ => .Float64
+        }
+    }
+    // Both are integers.
+    let a_signed = a.is_signed()
+    let b_signed = b.is_signed()
+    let aw = a.byte_width()
+    let bw = b.byte_width()
+    if a_signed == b_signed {
+        return if aw >= bw { a } else { b }
+    }
+    // Mixed signed and unsigned integers.
+    let signed_w = if a_signed { aw } else { bw }
+    let unsigned_w = if a_signed { bw } else { aw }
+    if signed_w > unsigned_w {
+        // Signed type is strictly wider -> holds full unsigned range.
+        return if a_signed { a } else { b }
+    }
+    // Need a signed type strictly wider than `unsigned_w`.
+    match unsigned_w {
+        1 => .Int16
+        2 => .Int32
+        4 => .Int64
+        // u64 + signed integer cannot fit losslessly in i64 -> Float64 (NumPy convention).
+        _ => .Float64
+    }
+}
+
+/// Checked `f64 -> i64` cast (rejects NaN, Inf, and out-of-range values with `NumericOverflow`).
+pub fn cast_f64_to_i64_checked(v: f64) -> i64 fails { geo_core.GeoError } {
+    if !v.is_finite() {
+        fail .NumericOverflow
+    }
+    let t = std.f64.trunc(v)
+    // i64 range is [-2^63, 2^63 - 1]; 2^63 as f64 is exact (9223372036854775808.0).
+    if t < -9223372036854775808.0 || t >= 9223372036854775808.0 {
+        fail .NumericOverflow
+    }
+    t.to_i64()
+}
+
+/// Checked `f64 -> u64` cast (rejects NaN, Inf, negatives, and >= 2^64).
+pub fn cast_f64_to_u64_checked(v: f64) -> u64 fails { geo_core.GeoError } {
+    if !v.is_finite() {
+        fail .NumericOverflow
+    }
+    let t = std.f64.trunc(v)
+    if t < 0.0 || t >= 18446744073709551616.0 {
+        fail .NumericOverflow
+    }
+    t.to_u64()
+}
+
+pub fn cast_f64_to_i32_checked(v: f64) -> i32 fails { geo_core.GeoError } {
+    if !v.is_finite() {
+        fail .NumericOverflow
+    }
+    let t = std.f64.trunc(v)
+    if t < -2147483648.0 || t > 2147483647.0 {
+        fail .NumericOverflow
+    }
+    t.to_i32()
+}
+
+pub fn cast_f64_to_u32_checked(v: f64) -> u32 fails { geo_core.GeoError } {
+    if !v.is_finite() {
+        fail .NumericOverflow
+    }
+    let t = std.f64.trunc(v)
+    if t < 0.0 || t > 4294967295.0 {
+        fail .NumericOverflow
+    }
+    t.to_u32()
+}
+
+pub fn cast_f64_to_i16_checked(v: f64) -> i16 fails { geo_core.GeoError } {
+    if !v.is_finite() {
+        fail .NumericOverflow
+    }
+    let t = std.f64.trunc(v)
+    if t < -32768.0 || t > 32767.0 {
+        fail .NumericOverflow
+    }
+    t.to_i16()
+}
+
+pub fn cast_f64_to_u16_checked(v: f64) -> u16 fails { geo_core.GeoError } {
+    if !v.is_finite() {
+        fail .NumericOverflow
+    }
+    let t = std.f64.trunc(v)
+    if t < 0.0 || t > 65535.0 {
+        fail .NumericOverflow
+    }
+    t.to_u16()
+}
+
+pub fn cast_f64_to_i8_checked(v: f64) -> i8 fails { geo_core.GeoError } {
+    if !v.is_finite() {
+        fail .NumericOverflow
+    }
+    let t = std.f64.trunc(v)
+    if t < -128.0 || t > 127.0 {
+        fail .NumericOverflow
+    }
+    t.to_i8()
+}
+
+pub fn cast_f64_to_u8_checked(v: f64) -> u8 fails { geo_core.GeoError } {
+    if !v.is_finite() {
+        fail .NumericOverflow
+    }
+    let t = std.f64.trunc(v)
+    if t < 0.0 || t > 255.0 {
+        fail .NumericOverflow
+    }
+    t.to_u8()
+}
+
+/// Checked `i64` arithmetic mapping std Overflow/DivByZero to `geo_core.GeoError`.
+pub fn checked_add_i64(a: i64, b: i64) -> i64 fails { geo_core.GeoError } {
+    try { std.i64.checked_add(a, b)? } catch { std.Overflow => fail .NumericOverflow }
+}
+
+pub fn checked_sub_i64(a: i64, b: i64) -> i64 fails { geo_core.GeoError } {
+    try { std.i64.checked_sub(a, b)? } catch { std.Overflow => fail .NumericOverflow }
+}
+
+pub fn checked_mul_i64(a: i64, b: i64) -> i64 fails { geo_core.GeoError } {
+    try { std.i64.checked_mul(a, b)? } catch { std.Overflow => fail .NumericOverflow }
+}
+
+pub fn checked_div_i64(a: i64, b: i64) -> i64 fails { geo_core.GeoError } {
+    try { std.i64.checked_div(a, b)? } catch {
+        std.DivByZero => fail .DivisionByZero
+        std.Overflow => fail .NumericOverflow
+    }
+}
+
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { geo_core.GeoError } {
+    try { std.u64.checked_add(a, b)? } catch { std.Overflow => fail .NumericOverflow }
+}
+
+pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { geo_core.GeoError } {
+    try { std.u64.checked_sub(a, b)? } catch { std.Overflow => fail .NumericOverflow }
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { geo_core.GeoError } {
+    try { std.u64.checked_mul(a, b)? } catch { std.Overflow => fail .NumericOverflow }
+}
+
+pub fn checked_div_u64(a: u64, b: u64) -> u64 fails { geo_core.GeoError } {
+    try { std.u64.checked_div(a, b)? } catch { std.DivByZero => fail .DivisionByZero }
+}
