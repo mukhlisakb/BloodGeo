@@ -1,0 +1,129 @@
+namespace phase3a_diff_runner
+
+@derive(std.Json)
+pub struct GeomMetrics {
+    pub wkt: str
+    pub wkb_le_hex: str
+    pub wkb_be_hex: str
+    pub geojson: str
+    pub area: f64
+    pub length: f64
+    pub cx: f64
+    pub cy: f64
+    pub hull_area: f64
+    pub valid: bool
+}
+
+@derive(std.Json)
+pub struct PredicateCase {
+    pub name: str
+    pub intersects: bool
+    pub disjoint: bool
+    pub within: bool
+    pub contains: bool
+    pub distance: f64
+}
+
+@derive(std.Json)
+pub struct Phase3aDiffReport {
+    pub geoms: Vec<GeomMetrics>
+    pub predicates: Vec<PredicateCase>
+}
+
+priv fn measure_one(wkt_in: str, lim: geo_core.ParseLimits) -> GeomMetrics fails { geo_core.GeoError, geo_io.IoError } {
+    let g = geo_io.from_wkt(wkt_in, lim)?
+    let wkb_le = geo_io.to_wkb(g, true)
+    let wkb_be = geo_io.to_wkb(g, false)
+    let hull = geo_geometry.convex_hull(g)?
+    let (cx, cy): (f64, f64) = match geo_geometry.centroid(g) {
+        .Some(p) => (p.x, p.y)
+        .None => (0.0, 0.0)
+    }
+    GeomMetrics {
+        wkt: geo_io.to_wkt(g)
+        wkb_le_hex: std.enc.hex_str(wkb_le)
+        wkb_be_hex: std.enc.hex_str(wkb_be)
+        geojson: geo_io.to_geojson_geometry(g)
+        area: geo_geometry.planar_area(g)
+        length: geo_geometry.planar_length(g)
+        cx
+        cy
+        hull_area: geo_geometry.planar_area(hull)
+        valid: geo_geometry.validate(g) is .Valid
+    }
+}
+
+priv fn eval_pred(name: str, wkt_a: str, wkt_b: str, lim: geo_core.ParseLimits) -> PredicateCase fails { geo_core.GeoError, geo_io.IoError } {
+    let a = geo_io.from_wkt(wkt_a, lim)?
+    let b = geo_io.from_wkt(wkt_b, lim)?
+    let dist = if a.is_empty() || b.is_empty() { -1.0 } else { geo_geometry.planar_distance(a, b)? }
+    PredicateCase {
+        name: name.clone()
+        intersects: geo_geometry.intersects(a, b)
+        disjoint: geo_geometry.disjoint(a, b)
+        within: geo_geometry.within(a, b)
+        contains: geo_geometry.contains(a, b)
+        distance: dist
+    }
+}
+
+priv fn build_report() -> Phase3aDiffReport fails { geo_core.GeoError, geo_io.IoError } {
+    let lim = geo_core.ParseLimits.default()
+    let wkts: [str; 8] = [
+        "POINT (106.8456 -6.2088)",
+        "LINESTRING (0 0, 3 4, 6 0, 10 0)",
+        "MULTILINESTRING ((0 0, 4 0), (0 2, 4 2, 4 5))",
+        "POLYGON ((500000 4500000, 500010 4500000, 500010 4500010, 500000 4500010, 500000 4500000), (500003 4500003, 500003 4500007, 500007 4500007, 500007 4500003, 500003 4500003))",
+        "POLYGON ((0 0, 10 0, 10 2, 2 2, 2 10, 0 10, 0 0))",
+        "MULTIPOLYGON (((0 0, 4 0, 4 4, 0 4, 0 0)), ((10 0, 16 0, 16 6, 10 6, 10 0)))",
+        "POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))",
+        "MULTIPOINT ((0 0), (5 1), (10 0), (4 8), (2 3))",
+    ]
+    let geoms = Vec.with_capacity<GeomMetrics>(wkts.len())
+    for i in 0..wkts.len() {
+        geoms.push(measure_one(wkts[i], lim)?)
+    }
+
+    let poly_hole = "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (3 3, 3 7, 7 7, 7 3, 3 3))"
+    let line_open = "LINESTRING (0 0, 10 0)"
+    let preds = Vec.with_capacity<PredicateCase>(14)
+    preds.push(eval_pred("pt_in_poly_interior", "POINT (1 1)", poly_hole, lim)?)
+    preds.push(eval_pred("pt_in_poly_hole", "POINT (5 5)", poly_hole, lim)?)
+    preds.push(eval_pred("pt_on_poly_boundary", "POINT (0 5)", poly_hole, lim)?)
+    preds.push(eval_pred("pt_on_hole_boundary", "POINT (3 5)", poly_hole, lim)?)
+    preds.push(eval_pred("pt_outside_poly", "POINT (15 5)", poly_hole, lim)?)
+    preds.push(eval_pred("pt_on_line_interior", "POINT (5 0)", line_open, lim)?)
+    preds.push(eval_pred("pt_on_line_endpoint", "POINT (0 0)", line_open, lim)?)
+    preds.push(eval_pred("line_within_poly", "LINESTRING (1 1, 2 8)", poly_hole, lim)?)
+    preds.push(eval_pred("line_crosses_hole", "LINESTRING (1 5, 9 5)", poly_hole, lim)?)
+    preds.push(eval_pred("line_disjoint_poly", "LINESTRING (12 0, 15 10)", poly_hole, lim)?)
+    preds.push(eval_pred("poly_inside_poly_band", "POLYGON ((1 1, 2 1, 2 9, 1 9, 1 1))", poly_hole, lim)?)
+    preds.push(eval_pred("poly_covers_hole", "POLYGON ((2 2, 8 2, 8 8, 2 8, 2 2))", poly_hole, lim)?)
+    preds.push(eval_pred("poly_disjoint_poly", "POLYGON ((20 20, 25 20, 25 25, 20 25, 20 20))", poly_hole, lim)?)
+    preds.push(eval_pred("empty_point_poly", "POINT EMPTY", poly_hole, lim)?)
+
+    Phase3aDiffReport { geoms, predicates: preds }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let rep = build_report()?
+        let json = std.json.encode(rep)
+        std.sys.Stdio.write_out("$json\n")?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("phase3a_diff_runner sys error: $kind")
+            1
+        }
+        geo_io.IoError.Geo(g) => {
+            std.sys.Stdio.eprintln("phase3a_diff_runner io geo error: $g")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("phase3a_diff_runner error")
+            let _ = e
+            1
+        }
+    }
+}

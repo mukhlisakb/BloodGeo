@@ -1,0 +1,419 @@
+namespace geo_io
+
+// ============================================================================
+// RFC 7946 GeoJSON Streaming Parser (std.json.Cursor) & Right-Hand-Rule Serializer
+// ============================================================================
+
+priv fn gj_parse_coord(c: std.json.Cursor, mut verts: u64, limits: geo_core.ParseLimits) -> (geo_core.Coord4D, geo_core.CoordDim) fails { IoError } {
+    verts += 1
+    if verts > limits.max_vertices_per_geometry {
+        fail .LimitExceeded
+    }
+    let arr = c
+    let e0 = try { arr.next_elem()? } catch { _ => fail .ParseError }
+    let .Some(xc) = e0 else { fail .ParseError }
+    let e1 = try { arr.next_elem()? } catch { _ => fail .ParseError }
+    let .Some(yc) = e1 else { fail .ParseError }
+    let x = try { xc.as_f64()? } catch { _ => fail .ParseError }
+    let y = try { yc.as_f64()? } catch { _ => fail .ParseError }
+    if !x.is_finite() || !y.is_finite() {
+        fail .Geo(.InvalidCoordinate)
+    }
+    let e2 = try { arr.next_elem()? } catch { _ => fail .ParseError }
+    if e2 is .Some(zc) {
+        let z = try { zc.as_f64()? } catch { _ => fail .ParseError }
+        if !z.is_finite() { fail .Geo(.InvalidCoordinate) }
+        (geo_core.Coord4D { x, y, z, m: 0.0 }, .XYZ)
+    } else {
+        (geo_core.Coord4D { x, y, z: 0.0, m: 0.0 }, .XY)
+    }
+}
+
+priv fn gj_parse_seq(c: std.json.Cursor, mut verts: u64, limits: geo_core.ParseLimits) -> geo_geometry.CoordSeq fails { IoError } {
+    let arr = c
+    let seq = geo_geometry.CoordSeq.new(.XY)
+    let first = true
+    while true {
+        let nxt = try { arr.next_elem()? } catch { _ => fail .ParseError }
+        let .Some(el) = nxt else { break }
+        let (pt, dim) = gj_parse_coord(el, mut verts, limits)?
+        if first {
+            first = false
+            seq = geo_geometry.CoordSeq.new(dim)
+        }
+        try { seq.push_4d(pt)? } catch { e => fail .Geo(e) }
+    }
+    seq
+}
+
+priv fn gj_parse_polygon_coords(c: std.json.Cursor, mut verts: u64, limits: geo_core.ParseLimits) -> geo_geometry.Polygon fails { IoError } {
+    let arr = c
+    let first_opt = try { arr.next_elem()? } catch { _ => fail .ParseError }
+    let .Some(ext_c) = first_opt else {
+        return geo_geometry.Polygon.empty(.XY)
+    }
+    let ext_seq = gj_parse_seq(ext_c, mut verts, limits)?
+    let ext = try { geo_geometry.LinearRing.from_coords(move ext_seq)? } catch { e => fail .Geo(e) }
+    let holes = Vec.new<geo_geometry.LinearRing>()
+    while true {
+        let nxt = try { arr.next_elem()? } catch { _ => fail .ParseError }
+        let .Some(hc) = nxt else { break }
+        let hseq = gj_parse_seq(hc, mut verts, limits)?
+        let hr = try { geo_geometry.LinearRing.from_coords(move hseq)? } catch { e => fail .Geo(e) }
+        holes.push(move hr)
+    }
+    geo_geometry.Polygon.new(move ext, move holes)
+}
+
+priv fn gj_parse_geometry_cursor(c: std.json.Cursor, depth: u32, mut verts: u64, limits: geo_core.ParseLimits) -> geo_geometry.Geometry fails { IoError } {
+    if depth > limits.max_geometry_depth {
+        fail .LimitExceeded
+    }
+    let typ = try { c.field("type")?.as_str()? } catch { _ => fail .ParseError }
+    match typ {
+        "Point" => {
+            let coords = try { c.field("coordinates")? } catch { _ => fail .ParseError }
+            let probe = coords
+            let first = try { probe.next_elem()? } catch { _ => fail .ParseError }
+            if first is .None {
+                return .Point(geo_geometry.Point.empty(.XY))
+            }
+            let (pt, dim) = gj_parse_coord(coords, mut verts, limits)?
+            .Point(geo_geometry.Point { coord: .Some(pt), dim })
+        }
+        "MultiPoint" => {
+            let coords = try { c.field("coordinates")? } catch { _ => fail .ParseError }
+            .MultiPoint(geo_geometry.MultiPoint { coords: gj_parse_seq(coords, mut verts, limits)? })
+        }
+        "LineString" => {
+            let coords = try { c.field("coordinates")? } catch { _ => fail .ParseError }
+            .LineString(geo_geometry.LineString { coords: gj_parse_seq(coords, mut verts, limits)? })
+        }
+        "MultiLineString" => {
+            let coords = try { c.field("coordinates")? } catch { _ => fail .ParseError }
+            let arr = coords
+            let parts = Vec.new<geo_geometry.CoordSeq>()
+            let dim: geo_core.CoordDim = .XY
+            while true {
+                let nxt = try { arr.next_elem()? } catch { _ => fail .ParseError }
+                let .Some(el) = nxt else { break }
+                let s = gj_parse_seq(el, mut verts, limits)?
+                if parts.is_empty() { dim = s.dim }
+                parts.push(move s)
+            }
+            .MultiLineString(geo_geometry.MultiLineString { parts, dim })
+        }
+        "Polygon" => {
+            let coords = try { c.field("coordinates")? } catch { _ => fail .ParseError }
+            .Polygon(gj_parse_polygon_coords(coords, mut verts, limits)?)
+        }
+        "MultiPolygon" => {
+            let coords = try { c.field("coordinates")? } catch { _ => fail .ParseError }
+            let arr = coords
+            let polys = Vec.new<geo_geometry.Polygon>()
+            let dim: geo_core.CoordDim = .XY
+            while true {
+                let nxt = try { arr.next_elem()? } catch { _ => fail .ParseError }
+                let .Some(el) = nxt else { break }
+                let poly = gj_parse_polygon_coords(el, mut verts, limits)?
+                if polys.is_empty() { dim = poly.dim }
+                polys.push(move poly)
+            }
+            .MultiPolygon(geo_geometry.MultiPolygon { polygons: polys, dim })
+        }
+        "GeometryCollection" => {
+            let geoms = try { c.field("geometries")? } catch { _ => fail .ParseError }
+            let arr = geoms
+            let parts = Vec.new<geo_geometry.Geometry>()
+            while true {
+                let nxt = try { arr.next_elem()? } catch { _ => fail .ParseError }
+                let .Some(el) = nxt else { break }
+                parts.push(gj_parse_geometry_cursor(el, depth + 1, mut verts, limits)?)
+            }
+            .GeometryCollection(geo_geometry.GeometryCollection { parts, dim: .XY })
+        }
+        _ => fail .ParseError
+    }
+}
+
+/// Parses an RFC 7946 GeoJSON geometry object using zero-alloc `std.json.Cursor`.
+pub fn from_geojson_geometry(bytes: [u8], limits: geo_core.ParseLimits) -> geo_geometry.Geometry fails { IoError } {
+    let c = std.json.Cursor.new(bytes)
+    let verts: u64 = 0
+    gj_parse_geometry_cursor(c, 0, mut verts, limits)?
+}
+
+priv fn gj_parse_feature_cursor(c: std.json.Cursor, mut verts: u64, limits: geo_core.ParseLimits) -> geo_vector.Feature fails { IoError } {
+    let typ = try { c.field("type")?.as_str()? } catch { _ => fail .ParseError }
+    if typ != "Feature" {
+        fail .ParseError
+    }
+    let geom_opt: Option<geo_geometry.Geometry> = match (try { c.get_field("geometry")? } catch { _ => fail .ParseError }) {
+        .None => .None
+        .Some(gc) => {
+            let k = try { gc.kind()? } catch { _ => fail .ParseError }
+            if k is .Null { .None } else { .Some(gj_parse_geometry_cursor(gc, 0, mut verts, limits)?) }
+        }
+    }
+    let feat = geo_vector.Feature.new(move geom_opt)
+    if (try { c.get_field("id")? } catch { _ => fail .ParseError }) is .Some(idc) {
+        let k = try { idc.kind()? } catch { _ => fail .ParseError }
+        if k is .Str {
+            let s = try { idc.as_str()? } catch { _ => fail .ParseError }
+            feat.set_id(.Str(move s))
+        } else if k is .Number {
+            let n = try { idc.as_i64()? } catch { _ => fail .ParseError }
+            feat.set_id(.Int(n))
+        }
+    }
+    if (try { c.get_field("properties")? } catch { _ => fail .ParseError }) is .Some(pc) {
+        let pk = try { pc.kind()? } catch { _ => fail .ParseError }
+        if pk is .Object {
+            let obj = pc
+            let count: u64 = 0
+            while true {
+                let nf = try { obj.next_field()? } catch { _ => fail .ParseError }
+                let .Some(fld) = nf else { break }
+                count += 1
+                if count > limits.max_properties_per_feature {
+                    fail .LimitExceeded
+                }
+                let key = try { std.text.from_utf8_slice(fld.key_raw)? } catch { _ => fail .InvalidUtf8 }
+                let vk = try { fld.value.kind()? } catch { _ => fail .ParseError }
+                let val: geo_vector.PropertyValue = match vk {
+                    .Null => .Null
+                    .Bool => {
+                        let b = try { fld.value.as_bool()? } catch { _ => fail .ParseError }
+                        .Bool(b)
+                    }
+                    .Str => {
+                        let s = try { fld.value.as_str()? } catch { _ => fail .ParseError }
+                        .Str(move s)
+                    }
+                    .Number => {
+                        if (try fld.value.as_i64()) is .Ok(iv) {
+                            .Int(iv)
+                        } else {
+                            let fv = try { fld.value.as_f64()? } catch { _ => fail .ParseError }
+                            .Float(fv)
+                        }
+                    }
+                    _ => .Str(try { std.text.from_utf8_slice(fld.value.raw()?)? } catch { _ => fail .ParseError })
+                }
+                feat.set_prop(move key, move val)
+            }
+        }
+    }
+    feat
+}
+
+/// Parses an RFC 7946 GeoJSON `FeatureCollection` (or single `Feature`) into a `FeatureCollection`.
+pub fn from_geojson(bytes: [u8], limits: geo_core.ParseLimits) -> geo_vector.FeatureCollection fails { IoError } {
+    let c = std.json.Cursor.new(bytes)
+    let typ = try { c.field("type")?.as_str()? } catch { _ => fail .ParseError }
+    let fc = geo_vector.FeatureCollection.new(geo_core.Crs.wgs84())
+    let verts: u64 = 0
+    if typ == "FeatureCollection" {
+        let feats_c = try { c.field("features")? } catch { _ => fail .ParseError }
+        let arr = feats_c
+        while true {
+            let nxt = try { arr.next_elem()? } catch { _ => fail .ParseError }
+            let .Some(el) = nxt else { break }
+            fc.push(gj_parse_feature_cursor(el, mut verts, limits)?)
+        }
+        fc
+    } else if typ == "Feature" {
+        fc.push(gj_parse_feature_cursor(c, mut verts, limits)?)
+        fc
+    } else {
+        let g = gj_parse_geometry_cursor(c, 0, mut verts, limits)?
+        fc.push(geo_vector.Feature.new(.Some(move g)))
+        fc
+    }
+}
+
+priv fn gj_push_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn gj_push_coord(mut out: std.bytes.Bytes, c: geo_core.Coord4D, dim: geo_core.CoordDim) {
+    out.push_byte('[')
+    out.push_str("${c.x},${c.y}")
+    if dim.has_z() {
+        out.push_str(",${c.z}")
+    }
+    out.push_byte(']')
+}
+
+priv fn gj_push_seq(mut out: std.bytes.Bytes, seq: geo_geometry.CoordSeq) {
+    out.push_byte('[')
+    for i in 0..seq.len() {
+        if i > 0 { out.push_byte(',') }
+        let .Ok(c) = try seq.get_4d(i) else { continue }
+        gj_push_coord(mut out, c, seq.dim)
+    }
+    out.push_byte(']')
+}
+
+priv fn gj_push_poly_rings(mut out: std.bytes.Bytes, poly: geo_geometry.Polygon) {
+    // RFC 7946 Section 3.1.6: enforce right-hand rule (exterior CCW, holes CW).
+    let oriented = geo_geometry.orient_polygon(poly, true)
+    out.push_byte('[')
+    if !oriented.is_empty() {
+        gj_push_seq(mut out, oriented.exterior.coords)
+        for h in 0..oriented.holes.len() {
+            out.push_byte(',')
+            gj_push_seq(mut out, oriented.holes[h].coords)
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn gj_write_geometry(mut out: std.bytes.Bytes, g: geo_geometry.Geometry) {
+    match g {
+        .Point(p) => {
+            out.push_str("{\"type\":\"Point\",\"coordinates\":")
+            if p.coord is .Some(c) {
+                gj_push_coord(mut out, c, p.dim)
+            } else {
+                out.push_str("[]")
+            }
+            out.push_byte('}')
+        }
+        .MultiPoint(mp) => {
+            out.push_str("{\"type\":\"MultiPoint\",\"coordinates\":")
+            gj_push_seq(mut out, mp.coords)
+            out.push_byte('}')
+        }
+        .LineString(ls) => {
+            out.push_str("{\"type\":\"LineString\",\"coordinates\":")
+            gj_push_seq(mut out, ls.coords)
+            out.push_byte('}')
+        }
+        .LinearRing(lr) => {
+            out.push_str("{\"type\":\"LineString\",\"coordinates\":")
+            gj_push_seq(mut out, lr.coords)
+            out.push_byte('}')
+        }
+        .MultiLineString(mls) => {
+            out.push_str("{\"type\":\"MultiLineString\",\"coordinates\":[")
+            for i in 0..mls.parts.len() {
+                if i > 0 { out.push_byte(',') }
+                gj_push_seq(mut out, mls.parts[i])
+            }
+            out.push_str("]}")
+        }
+        .Polygon(poly) => {
+            out.push_str("{\"type\":\"Polygon\",\"coordinates\":")
+            gj_push_poly_rings(mut out, poly)
+            out.push_byte('}')
+        }
+        .MultiPolygon(mp) => {
+            out.push_str("{\"type\":\"MultiPolygon\",\"coordinates\":[")
+            for i in 0..mp.polygons.len() {
+                if i > 0 { out.push_byte(',') }
+                gj_push_poly_rings(mut out, mp.polygons[i])
+            }
+            out.push_str("]}")
+        }
+        .GeometryCollection(gc) => {
+            out.push_str("{\"type\":\"GeometryCollection\",\"geometries\":[")
+            for i in 0..gc.parts.len() {
+                if i > 0 { out.push_byte(',') }
+                gj_write_geometry(mut out, gc.parts[i])
+            }
+            out.push_str("]}")
+        }
+    }
+}
+
+/// Serializes any `geo_geometry.Geometry` into RFC 7946 GeoJSON.
+pub fn to_geojson_geometry(g: geo_geometry.Geometry) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    gj_write_geometry(mut out, g)
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+/// Serializes a `geo_vector.FeatureCollection` into RFC 7946 GeoJSON.
+pub fn to_geojson(fc: geo_vector.FeatureCollection) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"type\":\"FeatureCollection\",\"features\":[")
+    for i in 0..fc.features.len() {
+        if i > 0 { out.push_byte(',') }
+        let f = fc.features[i]
+        out.push_str("{\"type\":\"Feature\",")
+        if f.id is .Some(fid) {
+            out.push_str("\"id\":")
+            match fid {
+                .Int(n) => out.push_i64(n)
+                .Str(s) => gj_push_escaped_str(mut out, s)
+            }
+            out.push_byte(',')
+        }
+        out.push_str("\"geometry\":")
+        if f.geometry is .Some(g) {
+            gj_write_geometry(mut out, g)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str(",\"properties\":{")
+        let keys = f.prop_keys()
+        for k in 0..keys.len() {
+            if k > 0 { out.push_byte(',') }
+            gj_push_escaped_str(mut out, keys[k])
+            out.push_byte(':')
+            if f.get_prop_cloned(keys[k]) is .Some(v) {
+                match v {
+                    .Null => out.push_str("null")
+                    .Bool(b) => out.push_str(if b { "true" } else { "false" })
+                    .Int(n) => out.push_i64(n)
+                    .Float(x) => out.push_str("$x")
+                    .Str(s) => gj_push_escaped_str(mut out, s)
+                }
+            } else {
+                out.push_str("null")
+            }
+        }
+        out.push_str("}}")
+    }
+    out.push_str("]}")
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+pub fn read_geojson(path: str, limits: geo_core.ParseLimits) -> geo_vector.FeatureCollection needs { std.sys.Fs } fails { IoError } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, limits.max_in_memory_bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail .System(kind)
+    }
+    from_geojson(raw.view_of(), limits)?
+}
+
+pub fn write_geojson(path: str, fc: geo_vector.FeatureCollection) -> () needs { std.sys.Fs } fails { IoError } {
+    let text = to_geojson(fc)
+    try { std.sys.Fs.write_atomic(path, text)? } catch {
+        std.sys.IoError { kind, .. } => fail .System(kind)
+    }
+}

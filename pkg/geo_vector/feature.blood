@@ -1,0 +1,161 @@
+namespace geo_vector
+
+/// Typed feature identifier (RFC 7946 allows integer or string IDs).
+@derive(Eq, Show)
+pub enum FeatureId {
+    Int(i64)
+    Str(str)
+}
+
+/// Typed attribute value attached to a vector feature.
+@derive(Eq, Show)
+pub enum PropertyValue {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+}
+
+/// Tabular field type for structured vector schemas (CSV, Shapefile, GeoPackage, GeoParquet).
+@derive(Copy, Eq, Show)
+pub enum FieldType {
+    Bool
+    Int64
+    Float64
+    String
+}
+
+@derive(Eq, Show)
+pub struct FieldSchema {
+    pub name: str
+    pub field_type: FieldType
+    pub nullable: bool
+}
+
+@derive(Eq, Show)
+pub struct LayerSchema {
+    pub name: str
+    pub fields: Vec<FieldSchema>
+}
+
+const DEFAULT_PROP_SIP_KEY: [u8; 16] = [
+    0x47, 0x65, 0x6f, 0x56, 0x65, 0x63, 0x74, 0x6f,
+    0x72, 0x50, 0x72, 0x6f, 0x70, 0x30, 0x31, 0x21,
+]
+
+/// Geospatial vector feature pairing an optional geometry with HashDoS-safe `SecureMap` attributes.
+pub struct Feature {
+    pub id: Option<FeatureId>
+    pub geometry: Option<geo_geometry.Geometry>
+    priv properties: std.SecureMap<str, PropertyValue>
+    pub bbox: Option<geo_core.BBox>
+}
+
+pub fn Feature.new(move geometry: Option<geo_geometry.Geometry>) -> Feature {
+    let key = std.crypto.SipKey.from_bytes(DEFAULT_PROP_SIP_KEY)
+    let bbox: Option<geo_core.BBox> = if geometry is .Some(g) { g.bbox() } else { .None }
+    Feature {
+        id: .None
+        geometry
+        properties: std.SecureMap.with_key<str, PropertyValue>(key)
+        bbox
+    }
+}
+
+pub fn Feature.with_id(move id: FeatureId, move geometry: Option<geo_geometry.Geometry>) -> Feature {
+    let f = Feature.new(move geometry)
+    Feature { id: .Some(id), ..f }
+}
+
+pub fn Feature.set_id(mut f: Feature, move id: FeatureId) {
+    f.id = .Some(id)
+}
+
+pub fn Feature.set_prop(mut f: Feature, move key: str, move value: PropertyValue) {
+    f.properties.insert(move key, move value)
+}
+
+pub fn Feature.get_prop_view(f: Feature, key: str) -> Option<view PropertyValue> {
+    f.properties.get_view_str(key)
+}
+
+pub fn Feature.get_prop_cloned(f: Feature, key: str) -> Option<PropertyValue> {
+    f.properties.get_cloned_str(key)
+}
+
+pub fn Feature.prop_count(f: Feature) -> u64 {
+    f.properties.len()
+}
+
+pub fn Feature.prop_keys(f: Feature) -> Vec<str> {
+    f.properties.keys()
+}
+
+/// Collection of vector features with explicit CRS, optional schema, and aggregate bounds.
+pub struct FeatureCollection {
+    pub crs: geo_core.Crs
+    pub schema: Option<LayerSchema>
+    pub bbox: Option<geo_core.BBox>
+    pub features: Vec<Feature>
+}
+
+pub fn FeatureCollection.new(move crs: geo_core.Crs) -> FeatureCollection {
+    FeatureCollection {
+        crs
+        schema: .None
+        bbox: .None
+        features: Vec.new<Feature>()
+    }
+}
+
+pub fn FeatureCollection.len(fc: FeatureCollection) -> u64 {
+    fc.features.len()
+}
+
+pub fn FeatureCollection.is_empty(fc: FeatureCollection) -> bool {
+    fc.features.is_empty()
+}
+
+pub fn FeatureCollection.push(mut fc: FeatureCollection, move feat: Feature) {
+    if feat.bbox is .Some(fb) {
+        fc.bbox = match fc.bbox {
+            .None => .Some(fb)
+            .Some(existing) => .Some(geo_core.BBox.union(existing, fb))
+        }
+    }
+    fc.features.push(move feat)
+}
+
+/// Returns indices of all features whose geometry bounding box intersects `query`.
+pub fn FeatureCollection.filter_bbox_indices(fc: FeatureCollection, query: geo_core.BBox) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..fc.features.len() {
+        if fc.features[i].bbox is .Some(fb) {
+            if fb.intersects(query) {
+                out.push(i)
+            }
+        }
+    }
+    out
+}
+
+/// Returns indices of all features whose geometry satisfies `geo_geometry.intersects(feat, query)`.
+pub fn FeatureCollection.filter_intersects_indices(fc: FeatureCollection, query: geo_geometry.Geometry) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let qbox = query.bbox()
+    for i in 0..fc.features.len() {
+        let f = fc.features[i]
+        if qbox is .Some(qb) && f.bbox is .Some(fb) {
+            if !fb.intersects(qb) {
+                continue
+            }
+        }
+        if f.geometry is .Some(fg) {
+            if geo_geometry.intersects(fg, query) {
+                out.push(i)
+            }
+        }
+    }
+    out
+}

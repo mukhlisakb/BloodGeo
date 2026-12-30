@@ -1,0 +1,230 @@
+namespace geo_geometry
+
+// ============================================================================
+// Shewchuk (1997) Adaptive Exact Floating-Point Geometric Predicates
+// Reference: Jonathan Richard Shewchuk, "Adaptive Precision Floating-Point
+// Arithmetic and Fast Robust Geometric Predicates", Discrete & Computational
+// Geometry 18(3):305-363, 1997.
+// ============================================================================
+
+const SHEWCHUK_EPS: f64 = 1.1102230246251565e-16 // 2^-53
+const CCW_ERRBOUND_A: f64 = (3.0 + 16.0 * SHEWCHUK_EPS) * SHEWCHUK_EPS
+
+/// Knuth's error-free Two-Sum: returns `(x, y)` such that `x + y == a + b` exactly.
+priv fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let x = a + b
+    let b_virt = x - a
+    let a_virt = x - b_virt
+    let b_round = b - b_virt
+    let a_round = a - a_virt
+    (x, a_round + b_round)
+}
+
+/// Error-free Two-Diff: returns `(x, y)` such that `x + y == a - b` exactly.
+priv fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let x = a - b
+    let b_virt = a - x
+    let a_virt = x + b_virt
+    let b_round = b_virt - b
+    let a_round = a - a_virt
+    (x, a_round + b_round)
+}
+
+/// Error-free Two-Product via hardware FMA: returns `(x, y)` with `x + y == a * b` exactly.
+priv fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let x = a * b
+    let y = std.f64.fma(a, b, -x)
+    (x, y)
+}
+
+/// Adds a scalar `b` to a non-overlapping expansion `e`, appending non-zero components to `out`.
+priv fn grow_expansion(e: [f64], b: f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(e.len() + 1)
+    let q = b
+    for i in 0..e.len() {
+        let (q_new, h) = two_sum(q, e[i])
+        q = q_new
+        if h != 0.0 {
+            out.push(h)
+        }
+    }
+    if q != 0.0 || out.is_empty() {
+        out.push(q)
+    }
+    out
+}
+
+/// Sums two non-overlapping expansions `e` and `f` via Shewchuk's linear merge.
+priv fn expansion_sum(e: [f64], f: [f64]) -> Vec<f64> {
+    let cur = e.to_vec()
+    for i in 0..f.len() {
+        cur = grow_expansion(cur, f[i])
+    }
+    cur
+}
+
+/// Exact product of two 2-component expansions `(a1 + a0) * (b1 + b0)`.
+priv fn two_two_prod(a1: f64, a0: f64, b1: f64, b0: f64) -> Vec<f64> {
+    let (p1, r1) = two_prod(a0, b0)
+    let (p2, r2) = two_prod(a1, b0)
+    let (p3, r3) = two_prod(a0, b1)
+    let (p4, r4) = two_prod(a1, b1)
+    let e = expansion_sum([r1, p1], [r2, p2])
+    let f = expansion_sum([r3, p3], [r4, p4])
+    expansion_sum(e, f)
+}
+
+priv fn negate_expansion(e: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(e.len())
+    for i in 0..e.len() {
+        out.push(-e[i])
+    }
+    out
+}
+
+/// Exact sign of `(a.x - c.x)*(b.y - c.y) - (a.y - c.y)*(b.x - c.x)` using Shewchuk expansions.
+priv fn orient2d_exact(a: geo_core.Coord2D, b: geo_core.Coord2D, c: geo_core.Coord2D) -> i8 {
+    let (acx_hi, acx_lo) = two_diff(a.x, c.x)
+    let (bcx_hi, bcx_lo) = two_diff(b.x, c.x)
+    let (acy_hi, acy_lo) = two_diff(a.y, c.y)
+    let (bcy_hi, bcy_lo) = two_diff(b.y, c.y)
+
+    let left = two_two_prod(acx_hi, acx_lo, bcy_hi, bcy_lo)
+    let right = two_two_prod(acy_hi, acy_lo, bcx_hi, bcx_lo)
+    let diff = expansion_sum(left, negate_expansion(right))
+
+    // Most significant non-zero component determines the exact sign.
+    loop (k: u64 = diff.len()) {
+        if k == 0 { break 0i8 }
+        let idx = k - 1
+        let v = diff[idx]
+        if v > 0.0 { break 1i8 }
+        if v < 0.0 { break -1i8 }
+        continue(idx)
+    }
+}
+
+/// Adaptive exact 2D orientation predicate:
+///   +1 => counter-clockwise (c is left of directed segment a -> b)
+///   -1 => clockwise (c is right of directed segment a -> b)
+///    0 => strictly collinear
+pub fn orient2d(a: geo_core.Coord2D, b: geo_core.Coord2D, c: geo_core.Coord2D) -> i8 {
+    let detleft = (a.x - c.x) * (b.y - c.y)
+    let detright = (a.y - c.y) * (b.x - c.x)
+    let det = detleft - detright
+
+    let detsum = if detleft > 0.0 {
+        if detright <= 0.0 {
+            return if det > 0.0 { 1i8 } else if det < 0.0 { -1i8 } else { 0i8 }
+        } else {
+            detleft + detright
+        }
+    } else if detleft < 0.0 {
+        if detright >= 0.0 {
+            return if det > 0.0 { 1i8 } else if det < 0.0 { -1i8 } else { 0i8 }
+        } else {
+            -detleft - detright
+        }
+    } else {
+        return if det > 0.0 { 1i8 } else if det < 0.0 { -1i8 } else { 0i8 }
+    }
+
+    let errbound = CCW_ERRBOUND_A * detsum
+    if det >= errbound {
+        1i8
+    } else if det <= -errbound {
+        -1i8
+    } else {
+        orient2d_exact(a, b, c)
+    }
+}
+
+/// Exact test whether point `p` lies on closed segment `[a, b]`.
+pub fn point_on_segment(p: geo_core.Coord2D, a: geo_core.Coord2D, b: geo_core.Coord2D) -> bool {
+    let min_x = std.f64.min(a.x, b.x)
+    let max_x = std.f64.max(a.x, b.x)
+    let min_y = std.f64.min(a.y, b.y)
+    let max_y = std.f64.max(a.y, b.y)
+    if p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y {
+        return false
+    }
+    orient2d(a, b, p) == 0
+}
+
+/// Exact closed segment-segment intersection test (includes endpoint touches & collinear overlaps).
+pub fn segments_intersect(
+    a1: geo_core.Coord2D,
+    a2: geo_core.Coord2D,
+    b1: geo_core.Coord2D,
+    b2: geo_core.Coord2D,
+) -> bool {
+    // Fast bbox rejection
+    if std.f64.max(a1.x, a2.x) < std.f64.min(b1.x, b2.x)
+        || std.f64.max(b1.x, b2.x) < std.f64.min(a1.x, a2.x)
+        || std.f64.max(a1.y, a2.y) < std.f64.min(b1.y, b2.y)
+        || std.f64.max(b1.y, b2.y) < std.f64.min(a1.y, a2.y)
+    {
+        return false
+    }
+    let o1 = orient2d(a1, a2, b1)
+    let o2 = orient2d(a1, a2, b2)
+    let o3 = orient2d(b1, b2, a1)
+    let o4 = orient2d(b1, b2, a2)
+
+    if (o1 > 0 && o2 < 0 || o1 < 0 && o2 > 0) && (o3 > 0 && o4 < 0 || o3 < 0 && o4 > 0) {
+        return true
+    }
+    if o1 == 0 && point_on_segment(b1, a1, a2) { return true }
+    if o2 == 0 && point_on_segment(b2, a1, a2) { return true }
+    if o3 == 0 && point_on_segment(a1, b1, b2) { return true }
+    if o4 == 0 && point_on_segment(a2, b1, b2) { return true }
+    false
+}
+
+/// Proper segment crossing test (segments cross strictly in their interiors, not merely touching at endpoints).
+pub fn segments_cross_proper(
+    a1: geo_core.Coord2D,
+    a2: geo_core.Coord2D,
+    b1: geo_core.Coord2D,
+    b2: geo_core.Coord2D,
+) -> bool {
+    let o1 = orient2d(a1, a2, b1)
+    let o2 = orient2d(a1, a2, b2)
+    let o3 = orient2d(b1, b2, a1)
+    let o4 = orient2d(b1, b2, a2)
+    ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+}
+
+/// Minimum squared Euclidean distance from point `p` to closed segment `[a, b]`.
+pub fn point_segment_distance_sq(p: geo_core.Coord2D, a: geo_core.Coord2D, b: geo_core.Coord2D) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len_sq = dx * dx + dy * dy
+    if len_sq == 0.0 {
+        return geo_core.Coord2D.planar_distance_sq(p, a)
+    }
+    let t_raw = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len_sq
+    let t = std.f64.clamp(t_raw, 0.0, 1.0)
+    let proj_x = a.x + t * dx
+    let proj_y = a.y + t * dy
+    let ex = p.x - proj_x
+    let ey = p.y - proj_y
+    ex * ex + ey * ey
+}
+
+/// Minimum squared Euclidean distance between closed segments `[a1, a2]` and `[b1, b2]`.
+pub fn segment_segment_distance_sq(
+    a1: geo_core.Coord2D,
+    a2: geo_core.Coord2D,
+    b1: geo_core.Coord2D,
+    b2: geo_core.Coord2D,
+) -> f64 {
+    if segments_intersect(a1, a2, b1, b2) {
+        return 0.0
+    }
+    let d1 = point_segment_distance_sq(a1, b1, b2)
+    let d2 = point_segment_distance_sq(a2, b1, b2)
+    let d3 = point_segment_distance_sq(b1, a1, a2)
+    let d4 = point_segment_distance_sq(b2, a1, a2)
+    std.f64.min(std.f64.min(d1, d2), std.f64.min(d3, d4))
+}

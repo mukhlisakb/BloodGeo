@@ -1,0 +1,172 @@
+namespace geo_geometry
+
+/// Flat interleaved coordinate sequence supporting OGC XY, XYZ, XYM, and XYZM dimensions.
+@derive(Eq, Show)
+pub struct CoordSeq {
+    pub dim: geo_core.CoordDim
+    priv values: Vec<f64>
+}
+
+pub fn CoordSeq.new(dim: geo_core.CoordDim) -> CoordSeq {
+    CoordSeq { dim, values: Vec.new<f64>() }
+}
+
+pub fn CoordSeq.with_capacity(dim: geo_core.CoordDim, count: u64) -> CoordSeq {
+    CoordSeq { dim, values: Vec.with_capacity<f64>(count * dim.width()) }
+}
+
+pub fn CoordSeq.from_2d(pts: [geo_core.Coord2D]) -> CoordSeq fails { geo_core.GeoError } {
+    let vals = Vec.with_capacity<f64>(pts.len() * 2)
+    for i in 0..pts.len() {
+        let p = pts[i]
+        if !p.is_finite() {
+            fail .InvalidCoordinate
+        }
+        vals.push(p.x)
+        vals.push(p.y)
+    }
+    CoordSeq { dim: .XY, values: vals }
+}
+
+pub fn CoordSeq.from_3d(pts: [geo_core.Coord3D]) -> CoordSeq fails { geo_core.GeoError } {
+    let vals = Vec.with_capacity<f64>(pts.len() * 3)
+    for i in 0..pts.len() {
+        let p = pts[i]
+        if !p.is_finite() {
+            fail .InvalidCoordinate
+        }
+        vals.push(p.x)
+        vals.push(p.y)
+        vals.push(p.z)
+    }
+    CoordSeq { dim: .XYZ, values: vals }
+}
+
+pub fn CoordSeq.from_raw(dim: geo_core.CoordDim, move values: Vec<f64>) -> CoordSeq fails { geo_core.GeoError } {
+    let stride = dim.width()
+    if values.len() % stride != 0 {
+        fail .InvalidDimensions
+    }
+    for i in 0..values.len() {
+        if !values[i].is_finite() {
+            fail .InvalidCoordinate
+        }
+    }
+    CoordSeq { dim, values }
+}
+
+pub fn CoordSeq.len(s: CoordSeq) -> u64 {
+    s.values.len() / s.dim.width()
+}
+
+pub fn CoordSeq.is_empty(s: CoordSeq) -> bool {
+    s.values.is_empty()
+}
+
+pub fn CoordSeq.push_2d(mut s: CoordSeq, x: f64, y: f64) -> () fails { geo_core.GeoError } {
+    if !x.is_finite() || !y.is_finite() {
+        fail .InvalidCoordinate
+    }
+    s.values.push(x)
+    s.values.push(y)
+    match s.dim {
+        .XY => ()
+        .XYZ | .XYM => s.values.push(0.0)
+        .XYZM => { s.values.push(0.0); s.values.push(0.0) }
+    }
+}
+
+pub fn CoordSeq.push_4d(mut s: CoordSeq, c: geo_core.Coord4D) -> () fails { geo_core.GeoError } {
+    if !c.x.is_finite() || !c.y.is_finite() || !c.z.is_finite() || !c.m.is_finite() {
+        fail .InvalidCoordinate
+    }
+    s.values.push(c.x)
+    s.values.push(c.y)
+    match s.dim {
+        .XY => ()
+        .XYZ => s.values.push(c.z)
+        .XYM => s.values.push(c.m)
+        .XYZM => { s.values.push(c.z); s.values.push(c.m) }
+    }
+}
+
+pub fn CoordSeq.get_2d(s: CoordSeq, idx: u64) -> geo_core.Coord2D fails { geo_core.GeoError } {
+    let n = s.len()
+    if idx >= n {
+        fail .OutOfBounds
+    }
+    let off = idx * s.dim.width()
+    geo_core.Coord2D { x: s.values[off], y: s.values[off + 1] }
+}
+
+pub fn CoordSeq.get_4d(s: CoordSeq, idx: u64) -> geo_core.Coord4D fails { geo_core.GeoError } {
+    let n = s.len()
+    if idx >= n {
+        fail .OutOfBounds
+    }
+    let off = idx * s.dim.width()
+    let x = s.values[off]
+    let y = s.values[off + 1]
+    match s.dim {
+        .XY => geo_core.Coord4D { x, y, z: 0.0, m: 0.0 }
+        .XYZ => geo_core.Coord4D { x, y, z: s.values[off + 2], m: 0.0 }
+        .XYM => geo_core.Coord4D { x, y, z: 0.0, m: s.values[off + 2] }
+        .XYZM => geo_core.Coord4D { x, y, z: s.values[off + 2], m: s.values[off + 3] }
+    }
+}
+
+/// Fast unchecked 2D accessor for validated internal geometry loops (`idx < s.len()`).
+pub fn CoordSeq.at_2d_fast(s: CoordSeq, idx: u64) -> geo_core.Coord2D {
+    let off = idx * s.dim.width()
+    geo_core.Coord2D { x: s.values[off], y: s.values[off + 1] }
+}
+
+pub fn CoordSeq.is_closed(s: CoordSeq) -> bool {
+    let n = s.len()
+    if n < 2 {
+        return false
+    }
+    let first = s.at_2d_fast(0)
+    let last = s.at_2d_fast(n - 1)
+    first.x == last.x && first.y == last.y
+}
+
+pub fn CoordSeq.bbox(s: CoordSeq) -> Option<geo_core.BBox> {
+    let n = s.len()
+    if n == 0 {
+        return .None
+    }
+    let p0 = s.at_2d_fast(0)
+    let min_x = p0.x
+    let min_y = p0.y
+    let max_x = p0.x
+    let max_y = p0.y
+    for i in 1..n {
+        let p = s.at_2d_fast(i)
+        if p.x < min_x { min_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.x > max_x { max_x = p.x }
+        if p.y > max_y { max_y = p.y }
+    }
+    .Some(geo_core.BBox { min_x, min_y, max_x, max_y })
+}
+
+pub fn CoordSeq.reversed(s: CoordSeq) -> CoordSeq {
+    let n = s.len()
+    let stride = s.dim.width()
+    let out = Vec.with_capacity<f64>(s.values.len())
+    loop (k: u64 = n) {
+        if k == 0 { break }
+        let idx = k - 1
+        let off = idx * stride
+        for j in 0..stride {
+            out.push(s.values[off + j])
+        }
+        continue(idx)
+    }
+    CoordSeq { dim: s.dim, values: out }
+}
+
+pub fn CoordSeq.values_view(s: CoordSeq) -> [f64] {
+    s.values.view_of()
+}

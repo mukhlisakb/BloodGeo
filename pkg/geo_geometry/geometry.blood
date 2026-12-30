@@ -1,0 +1,254 @@
+namespace geo_geometry
+
+/// OGC Simple Features Point (empty when `coord` is `.None`).
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub coord: Option<geo_core.Coord4D>
+    pub dim: geo_core.CoordDim
+}
+
+pub fn Point.xy(x: f64, y: f64) -> Point fails { geo_core.GeoError } {
+    let c = geo_core.Coord4D.new(x, y, 0.0, 0.0)?
+    Point { coord: .Some(c), dim: .XY }
+}
+
+pub fn Point.xyz(x: f64, y: f64, z: f64) -> Point fails { geo_core.GeoError } {
+    let c = geo_core.Coord4D.new(x, y, z, 0.0)?
+    Point { coord: .Some(c), dim: .XYZ }
+}
+
+pub fn Point.empty(dim: geo_core.CoordDim) -> Point {
+    Point { coord: .None, dim }
+}
+
+pub fn Point.is_empty(p: Point) -> bool {
+    p.coord is .None
+}
+
+/// OGC Simple Features MultiPoint.
+@derive(Eq, Show)
+pub struct MultiPoint {
+    pub coords: CoordSeq
+}
+
+/// OGC Simple Features LineString.
+@derive(Eq, Show)
+pub struct LineString {
+    pub coords: CoordSeq
+}
+
+/// OGC Simple Features MultiLineString.
+@derive(Eq, Show)
+pub struct MultiLineString {
+    pub parts: Vec<CoordSeq>
+    pub dim: geo_core.CoordDim
+}
+
+/// OGC Simple Features closed LinearRing (`first == last`, `>= 4` vertices when non-empty).
+@derive(Eq, Show)
+pub struct LinearRing {
+    pub coords: CoordSeq
+}
+
+pub fn LinearRing.from_coords(move coords: CoordSeq) -> LinearRing fails { geo_core.GeoError } {
+    if coords.is_empty() {
+        return LinearRing { coords }
+    }
+    if coords.len() < 4 || !coords.is_closed() {
+        fail .InvalidTopology
+    }
+    LinearRing { coords }
+}
+
+/// Automatically closes an open coordinate sequence into a `LinearRing` if needed.
+pub fn LinearRing.from_2d_auto_close(pts: [geo_core.Coord2D]) -> LinearRing fails { geo_core.GeoError } {
+    if pts.is_empty() {
+        return LinearRing { coords: CoordSeq.new(.XY) }
+    }
+    let seq = CoordSeq.from_2d(pts)?
+    if !seq.is_closed() {
+        let p0 = seq.at_2d_fast(0)
+        seq.push_2d(p0.x, p0.y)?
+    }
+    if seq.len() < 4 {
+        fail .InvalidTopology
+    }
+    LinearRing { coords: seq }
+}
+
+/// OGC Simple Features Polygon (1 exterior ring + 0..k interior hole rings).
+@derive(Eq, Show)
+pub struct Polygon {
+    pub exterior: LinearRing
+    pub holes: Vec<LinearRing>
+    pub dim: geo_core.CoordDim
+}
+
+pub fn Polygon.new(move exterior: LinearRing, move holes: Vec<LinearRing>) -> Polygon {
+    let dim = exterior.coords.dim
+    Polygon { exterior, holes, dim }
+}
+
+pub fn Polygon.empty(dim: geo_core.CoordDim) -> Polygon {
+    Polygon { exterior: LinearRing { coords: CoordSeq.new(dim) }, holes: [], dim }
+}
+
+pub fn Polygon.is_empty(p: Polygon) -> bool {
+    p.exterior.coords.is_empty()
+}
+
+/// OGC Simple Features MultiPolygon.
+@derive(Eq, Show)
+pub struct MultiPolygon {
+    pub polygons: Vec<Polygon>
+    pub dim: geo_core.CoordDim
+}
+
+/// OGC Simple Features GeometryCollection.
+@derive(Eq, Show)
+pub struct GeometryCollection {
+    pub parts: Vec<Geometry>
+    pub dim: geo_core.CoordDim
+}
+
+/// Closed OGC Simple Features Geometry enum supporting all 8 required geometry types.
+@derive(Eq, Show)
+pub enum Geometry {
+    Point(Point)
+    MultiPoint(MultiPoint)
+    LineString(LineString)
+    MultiLineString(MultiLineString)
+    LinearRing(LinearRing)
+    Polygon(Polygon)
+    MultiPolygon(MultiPolygon)
+    GeometryCollection(GeometryCollection)
+}
+
+pub fn Geometry.point(x: f64, y: f64) -> Geometry fails { geo_core.GeoError } {
+    .Point(Point.xy(x, y)?)
+}
+
+pub fn Geometry.point_z(x: f64, y: f64, z: f64) -> Geometry fails { geo_core.GeoError } {
+    .Point(Point.xyz(x, y, z)?)
+}
+
+pub fn Geometry.linestring_2d(pts: [geo_core.Coord2D]) -> Geometry fails { geo_core.GeoError } {
+    .LineString(LineString { coords: CoordSeq.from_2d(pts)? })
+}
+
+pub fn Geometry.polygon_2d(exterior: [geo_core.Coord2D], move holes: Vec<LinearRing>) -> Geometry fails { geo_core.GeoError } {
+    let ext = LinearRing.from_2d_auto_close(exterior)?
+    .Polygon(Polygon.new(move ext, move holes))
+}
+
+pub fn Geometry.dim(g: Geometry) -> geo_core.CoordDim {
+    match g {
+        .Point(p) => p.dim
+        .MultiPoint(mp) => mp.coords.dim
+        .LineString(ls) => ls.coords.dim
+        .MultiLineString(mls) => mls.dim
+        .LinearRing(lr) => lr.coords.dim
+        .Polygon(poly) => poly.dim
+        .MultiPolygon(mp) => mp.dim
+        .GeometryCollection(gc) => gc.dim
+    }
+}
+
+pub fn Geometry.is_empty(g: Geometry) -> bool {
+    match g {
+        .Point(p) => p.is_empty()
+        .MultiPoint(mp) => mp.coords.is_empty()
+        .LineString(ls) => ls.coords.is_empty()
+        .MultiLineString(mls) => {
+            for i in 0..mls.parts.len() {
+                if !mls.parts[i].is_empty() { return false }
+            }
+            true
+        }
+        .LinearRing(lr) => lr.coords.is_empty()
+        .Polygon(poly) => poly.is_empty()
+        .MultiPolygon(mp) => {
+            for i in 0..mp.polygons.len() {
+                if !mp.polygons[i].is_empty() { return false }
+            }
+            true
+        }
+        .GeometryCollection(gc) => {
+            for i in 0..gc.parts.len() {
+                if !gc.parts[i].is_empty() { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn merge_bbox_opt(a: Option<geo_core.BBox>, b: Option<geo_core.BBox>) -> Option<geo_core.BBox> {
+    match a {
+        .None => b
+        .Some(ba) => match b {
+            .None => .Some(ba)
+            .Some(bb) => .Some(geo_core.BBox.union(ba, bb))
+        }
+    }
+}
+
+pub fn Polygon.bbox(p: Polygon) -> Option<geo_core.BBox> {
+    p.exterior.coords.bbox()
+}
+
+pub fn Geometry.bbox(g: Geometry) -> Option<geo_core.BBox> {
+    match g {
+        .Point(p) => {
+            if p.coord is .Some(c) {
+                .Some(geo_core.BBox { min_x: c.x, min_y: c.y, max_x: c.x, max_y: c.y })
+            } else {
+                .None
+            }
+        }
+        .MultiPoint(mp) => mp.coords.bbox()
+        .LineString(ls) => ls.coords.bbox()
+        .MultiLineString(mls) => {
+            let acc: Option<geo_core.BBox> = .None
+            for i in 0..mls.parts.len() {
+                acc = merge_bbox_opt(acc, mls.parts[i].bbox())
+            }
+            acc
+        }
+        .LinearRing(lr) => lr.coords.bbox()
+        .Polygon(poly) => poly.bbox()
+        .MultiPolygon(mp) => {
+            let acc: Option<geo_core.BBox> = .None
+            for i in 0..mp.polygons.len() {
+                acc = merge_bbox_opt(acc, mp.polygons[i].bbox())
+            }
+            acc
+        }
+        .GeometryCollection(gc) => {
+            let acc: Option<geo_core.BBox> = .None
+            for i in 0..gc.parts.len() {
+                acc = merge_bbox_opt(acc, gc.parts[i].bbox())
+            }
+            acc
+        }
+    }
+}
+
+/// Topological dimension per OGC Simple Features (0 = Point, 1 = Line, 2 = Polygon, -1 = Empty).
+pub fn Geometry.topological_dim(g: Geometry) -> i8 {
+    if g.is_empty() {
+        return -1i8
+    }
+    match g {
+        .Point(_) | .MultiPoint(_) => 0i8
+        .LineString(_) | .MultiLineString(_) | .LinearRing(_) => 1i8
+        .Polygon(_) | .MultiPolygon(_) => 2i8
+        .GeometryCollection(gc) => {
+            let max_d: i8 = -1i8
+            for i in 0..gc.parts.len() {
+                let d = gc.parts[i].topological_dim()
+                if d > max_d { max_d = d }
+            }
+            max_d
+        }
+    }
+}

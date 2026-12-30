@@ -1,11 +1,14 @@
 Workspace {
     toolchain: "0.0.27"
     members: [
-        "packages/geo_core",
-        "packages/geo_numeric",
-        "packages/geo_raster",
-        "packages/geo_io",
+        "pkg/geo_core",
+        "pkg/geo_numeric",
+        "pkg/geo_raster",
+        "pkg/geo_geometry",
+        "pkg/geo_vector",
+        "pkg/geo_io",
         "tests/differential/phase1_runner",
         "tests/differential/phase2_runner",
+        "tests/differential/phase3a_runner",
     ]
 }

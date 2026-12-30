@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.27"
+
+jobs:
+  verify:
+    name: Blood Check, Lint, Test & Fuzz (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64
+            os: ubuntu-24.04
+            blood_host: linux-x86_64
+          - name: macOS arm64
+            os: macos-15
+            blood_host: macos-arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          host="${{ matrix.blood_host }}"
+          archive="blood-${ver}-${host}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null; then
+              sha256sum -c archive.sha256
+            else
+              shasum -a 256 -c archive.sha256
+            fi
+          )
+          install_dir="${HOME}/.blood-ci"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          tar -xzf "${tmp}/${archive}" -C "$install_dir"
+          echo "${install_dir}" >> "$GITHUB_PATH"
+          "${install_dir}/blood" --version
+
+      - name: Verify pure package capability isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pkg in geo_core geo_numeric geo_raster geo_geometry geo_vector; do
+            manifest="pkg/${pkg}/package.blood"
+            grep -q 'caps: \[\]' "$manifest" || { echo "ERROR: ${manifest} must declare caps: []"; exit 1; }
+            if grep -q 'ffi:' "$manifest"; then
+              echo "ERROR: ${manifest} must not declare ffi:"
+              exit 1
+            fi
+          done
+          echo "OK: all pure packages enforce caps: [] and zero ffi:"
+
+      - name: Blood typecheck & ownership check
+        run: blood check
+
+      - name: Blood static lint
+        run: blood lint
+
+      - name: Blood unit, property, security & fuzz tests
+        run: blood test
+
+      - name: Coverage-guided VM fuzzing (GeoTIFF/LZW/PackBits & WKB/WKT/GeoJSON)
+        run: |
+          blood test 'geo_io.fuzz: GeoTIFF & LZW decoders never trap on arbitrary bytes' --fuzz 100
+          blood test 'geo_io.fuzz: WKB, WKT, and GeoJSON parsers never trap on arbitrary bytes' --fuzz 100
+
+      - name: Phase 0 PoC workspace regression check
+        run: |
+          cd poc
+          blood check
+          blood lint
+          blood test
+
+  differential:
+    name: Differential Validation (NumPy & Shapely/GEOS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Clang and Python differential oracles
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang python3 python3-pip
+          python3 -m pip install --break-system-packages numpy shapely
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -)
+          install_dir="${HOME}/.blood-ci"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          tar -xzf "${tmp}/${archive}" -C "$install_dir"
+          echo "${install_dir}" >> "$GITHUB_PATH"
+          "${install_dir}/blood" --version
+
+      - name: Run Phase 1 differential validation (vs NumPy)
+        run: python3 tests/differential/verify_phase1_numpy.py
+
+      - name: Run Phase 2 differential validation (vs NumPy & TIFF 6.0/zlib)
+        run: python3 tests/differential/verify_phase2_raster.py
+
+      - name: Run Phase 3a differential validation (vs Shapely/GEOS)
+        run: python3 tests/differential/verify_phase3a_geos.py

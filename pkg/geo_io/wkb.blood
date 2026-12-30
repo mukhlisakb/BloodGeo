@@ -1,0 +1,328 @@
+namespace geo_io
+
+// ============================================================================
+// ISO/OGC Well-Known Binary (WKB) & EWKB Decoder + Canonical ISO WKB Encoder
+// Pre-validates remaining byte counts before Vec allocation (prevents vertex-bomb OOM).
+// ============================================================================
+
+priv struct WkbReader {
+    src: [u8]
+    pos: u64
+    limits: geo_core.ParseLimits
+    vertices_seen: u64
+}
+
+priv fn wkb_remaining(r: WkbReader) -> u64 {
+    r.src.len() - r.pos
+}
+
+priv fn wkb_u8(mut r: WkbReader) -> u8 fails { IoError } {
+    if r.pos >= r.src.len() { fail .UnexpectedEof }
+    let v = r.src[r.pos]
+    r.pos += 1
+    v
+}
+
+priv fn wkb_u32(mut r: WkbReader, le: bool) -> u32 fails { IoError } {
+    if wkb_remaining(r) < 4 { fail .UnexpectedEof }
+    let p = r.pos
+    r.pos += 4
+    if le {
+        r.src[p].to_u32() | (r.src[p + 1].to_u32() << 8) | (r.src[p + 2].to_u32() << 16) | (r.src[p + 3].to_u32() << 24)
+    } else {
+        (r.src[p].to_u32() << 24) | (r.src[p + 1].to_u32() << 16) | (r.src[p + 2].to_u32() << 8) | r.src[p + 3].to_u32()
+    }
+}
+
+priv fn wkb_f64(mut r: WkbReader, le: bool) -> f64 fails { IoError } {
+    if wkb_remaining(r) < 8 { fail .UnexpectedEof }
+    let p = r.pos
+    r.pos += 8
+    let bits: u64 = if le {
+        r.src[p].to_u64()
+            | (r.src[p + 1].to_u64() << 8)
+            | (r.src[p + 2].to_u64() << 16)
+            | (r.src[p + 3].to_u64() << 24)
+            | (r.src[p + 4].to_u64() << 32)
+            | (r.src[p + 5].to_u64() << 40)
+            | (r.src[p + 6].to_u64() << 48)
+            | (r.src[p + 7].to_u64() << 56)
+    } else {
+        (r.src[p].to_u64() << 56)
+            | (r.src[p + 1].to_u64() << 48)
+            | (r.src[p + 2].to_u64() << 40)
+            | (r.src[p + 3].to_u64() << 32)
+            | (r.src[p + 4].to_u64() << 24)
+            | (r.src[p + 5].to_u64() << 16)
+            | (r.src[p + 6].to_u64() << 8)
+            | r.src[p + 7].to_u64()
+    }
+    std.f64.from_bits(bits)
+}
+
+priv fn wkb_read_coord(mut r: WkbReader, le: bool, dim: geo_core.CoordDim) -> geo_core.Coord4D fails { IoError } {
+    r.vertices_seen += 1
+    if r.vertices_seen > r.limits.max_vertices_per_geometry {
+        fail .LimitExceeded
+    }
+    let x = wkb_f64(mut r, le)?
+    let y = wkb_f64(mut r, le)?
+    let z = if dim.has_z() { wkb_f64(mut r, le)? } else { 0.0 }
+    let m = if dim.has_m() { wkb_f64(mut r, le)? } else { 0.0 }
+    geo_core.Coord4D { x, y, z, m }
+}
+
+priv fn wkb_read_seq(mut r: WkbReader, le: bool, dim: geo_core.CoordDim) -> geo_geometry.CoordSeq fails { IoError } {
+    let count = wkb_u32(mut r, le)?.to_u64()
+    let stride_bytes = dim.width() * 8
+    let needed = try { geo_numeric.checked_mul_u64(count, stride_bytes)? } catch { e => fail .Geo(e) }
+    if needed > wkb_remaining(r) {
+        fail .UnexpectedEof
+    }
+    if r.vertices_seen + count > r.limits.max_vertices_per_geometry {
+        fail .LimitExceeded
+    }
+    let seq = geo_geometry.CoordSeq.with_capacity(dim, count)
+    for _i in 0..count {
+        let c = wkb_read_coord(mut r, le, dim)?
+        try { seq.push_4d(c)? } catch { e => fail .Geo(e) }
+    }
+    seq
+}
+
+priv fn wkb_decode_geom(mut r: WkbReader, depth: u32) -> geo_geometry.Geometry fails { IoError } {
+    if depth > r.limits.max_geometry_depth {
+        fail .LimitExceeded
+    }
+    let bo = wkb_u8(mut r)?
+    let le = if bo == 1 {
+        true
+    } else if bo == 0 {
+        false
+    } else {
+        fail .InvalidMagic
+    }
+    let raw_type = wkb_u32(mut r, le)?
+    // Handle EWKB flag bits (0x80000000 Z, 0x40000000 M, 0x20000000 SRID) and ISO +1000/+2000/+3000 codes.
+    let ewkb_z = (raw_type & 0x8000_0000) != 0
+    let ewkb_m = (raw_type & 0x4000_0000) != 0
+    let ewkb_srid = (raw_type & 0x2000_0000) != 0
+    if ewkb_srid {
+        let _ = wkb_u32(mut r, le)?
+    }
+    let base_raw = raw_type & 0x1FFF_FFFF
+    let iso_group = base_raw / 1000
+    let geom_type = base_raw % 1000
+    let has_z = ewkb_z || iso_group == 1 || iso_group == 3
+    let has_m = ewkb_m || iso_group == 2 || iso_group == 3
+    let dim: geo_core.CoordDim = if has_z && has_m {
+        .XYZM
+    } else if has_z {
+        .XYZ
+    } else if has_m {
+        .XYM
+    } else {
+        .XY
+    }
+
+    match geom_type {
+        1 => {
+            let c = wkb_read_coord(mut r, le, dim)?
+            if c.x.is_nan() && c.y.is_nan() {
+                .Point(geo_geometry.Point.empty(dim))
+            } else if !c.x.is_finite() || !c.y.is_finite() || !c.z.is_finite() || !c.m.is_finite() {
+                fail .Geo(.InvalidCoordinate)
+            } else {
+                .Point(geo_geometry.Point { coord: .Some(c), dim })
+            }
+        }
+        2 => {
+            let seq = wkb_read_seq(mut r, le, dim)?
+            .LineString(geo_geometry.LineString { coords: seq })
+        }
+        3 => {
+            let num_rings = wkb_u32(mut r, le)?.to_u64()
+            if num_rings == 0 {
+                return .Polygon(geo_geometry.Polygon.empty(dim))
+            }
+            if num_rings * 4 > wkb_remaining(r) {
+                fail .UnexpectedEof
+            }
+            let ext_seq = wkb_read_seq(mut r, le, dim)?
+            let ext = try { geo_geometry.LinearRing.from_coords(move ext_seq)? } catch { e => fail .Geo(e) }
+            let holes = Vec.with_capacity<geo_geometry.LinearRing>(num_rings - 1)
+            for _h in 1..num_rings {
+                let hseq = wkb_read_seq(mut r, le, dim)?
+                let hr = try { geo_geometry.LinearRing.from_coords(move hseq)? } catch { e => fail .Geo(e) }
+                holes.push(move hr)
+            }
+            .Polygon(geo_geometry.Polygon.new(move ext, move holes))
+        }
+        4 => {
+            let count = wkb_u32(mut r, le)?.to_u64()
+            if count * 5 > wkb_remaining(r) { fail .UnexpectedEof }
+            let seq = geo_geometry.CoordSeq.with_capacity(dim, count)
+            for _i in 0..count {
+                let sub = wkb_decode_geom(mut r, depth + 1)?
+                if sub is .Point(pt) {
+                    if pt.coord is .Some(c) {
+                        try { seq.push_4d(c)? } catch { e => fail .Geo(e) }
+                    }
+                } else {
+                    fail .MalformedHeader
+                }
+            }
+            .MultiPoint(geo_geometry.MultiPoint { coords: seq })
+        }
+        5 => {
+            let count = wkb_u32(mut r, le)?.to_u64()
+            if count * 5 > wkb_remaining(r) { fail .UnexpectedEof }
+            let parts = Vec.with_capacity<geo_geometry.CoordSeq>(count)
+            for _i in 0..count {
+                let sub = wkb_decode_geom(mut r, depth + 1)?
+                if sub is .LineString(ls) {
+                    parts.push(ls.coords)
+                } else {
+                    fail .MalformedHeader
+                }
+            }
+            .MultiLineString(geo_geometry.MultiLineString { parts, dim })
+        }
+        6 => {
+            let count = wkb_u32(mut r, le)?.to_u64()
+            if count * 5 > wkb_remaining(r) { fail .UnexpectedEof }
+            let polys = Vec.with_capacity<geo_geometry.Polygon>(count)
+            for _i in 0..count {
+                let sub = wkb_decode_geom(mut r, depth + 1)?
+                if sub is .Polygon(poly) {
+                    polys.push(poly)
+                } else {
+                    fail .MalformedHeader
+                }
+            }
+            .MultiPolygon(geo_geometry.MultiPolygon { polygons: polys, dim })
+        }
+        7 => {
+            let count = wkb_u32(mut r, le)?.to_u64()
+            if count * 5 > wkb_remaining(r) { fail .UnexpectedEof }
+            let parts = Vec.with_capacity<geo_geometry.Geometry>(count)
+            for _i in 0..count {
+                parts.push(wkb_decode_geom(mut r, depth + 1)?)
+            }
+            .GeometryCollection(geo_geometry.GeometryCollection { parts, dim })
+        }
+        _ => fail .UnsupportedFormat
+    }
+}
+
+/// Decodes an ISO WKB or EWKB byte slice into a `geo_geometry.Geometry`.
+pub fn from_wkb(bytes: [u8], limits: geo_core.ParseLimits) -> geo_geometry.Geometry fails { IoError } {
+    let r = WkbReader { src: bytes, pos: 0, limits, vertices_seen: 0 }
+    wkb_decode_geom(mut r, 0)?
+}
+
+priv fn wkb_push_u32(mut out: std.bytes.Bytes, v: u32, le: bool) {
+    if le { out.push_u32_le(v) } else { out.push_u32_be(v) }
+}
+
+priv fn wkb_push_f64(mut out: std.bytes.Bytes, v: f64, le: bool) {
+    let bits = v.to_bits()
+    if le { out.push_u64_le(bits) } else { out.push_u64_be(bits) }
+}
+
+priv fn wkb_iso_code(base: u32, dim: geo_core.CoordDim) -> u32 {
+    let offset: u32 = match dim {
+        .XY => 0
+        .XYZ => 1000
+        .XYM => 2000
+        .XYZM => 3000
+    }
+    base + offset
+}
+
+priv fn wkb_push_coord(mut out: std.bytes.Bytes, c: geo_core.Coord4D, dim: geo_core.CoordDim, le: bool) {
+    wkb_push_f64(mut out, c.x, le)
+    wkb_push_f64(mut out, c.y, le)
+    if dim.has_z() { wkb_push_f64(mut out, c.z, le) }
+    if dim.has_m() { wkb_push_f64(mut out, c.m, le) }
+}
+
+priv fn wkb_push_seq(mut out: std.bytes.Bytes, seq: geo_geometry.CoordSeq, le: bool) {
+    wkb_push_u32(mut out, seq.len().to_u32(), le)
+    for i in 0..seq.len() {
+        let .Ok(c) = try seq.get_4d(i) else { continue }
+        wkb_push_coord(mut out, c, seq.dim, le)
+    }
+}
+
+priv fn wkb_encode_geom(mut out: std.bytes.Bytes, g: geo_geometry.Geometry, le: bool) {
+    out.push_byte(if le { 1 } else { 0 })
+    let dim = g.dim()
+    match g {
+        .Point(p) => {
+            wkb_push_u32(mut out, wkb_iso_code(1, dim), le)
+            if p.coord is .Some(c) {
+                wkb_push_coord(mut out, c, dim, le)
+            } else {
+                wkb_push_coord(mut out, geo_core.Coord4D { x: std.f64.NAN, y: std.f64.NAN, z: std.f64.NAN, m: std.f64.NAN }, dim, le)
+            }
+        }
+        .LineString(ls) => {
+            wkb_push_u32(mut out, wkb_iso_code(2, dim), le)
+            wkb_push_seq(mut out, ls.coords, le)
+        }
+        .LinearRing(lr) => {
+            // WKB encodes LinearRing as LineString (type 2).
+            wkb_push_u32(mut out, wkb_iso_code(2, dim), le)
+            wkb_push_seq(mut out, lr.coords, le)
+        }
+        .Polygon(poly) => {
+            wkb_push_u32(mut out, wkb_iso_code(3, dim), le)
+            if poly.is_empty() {
+                wkb_push_u32(mut out, 0, le)
+            } else {
+                wkb_push_u32(mut out, (1 + poly.holes.len()).to_u32(), le)
+                wkb_push_seq(mut out, poly.exterior.coords, le)
+                for h in 0..poly.holes.len() {
+                    wkb_push_seq(mut out, poly.holes[h].coords, le)
+                }
+            }
+        }
+        .MultiPoint(mp) => {
+            wkb_push_u32(mut out, wkb_iso_code(4, dim), le)
+            wkb_push_u32(mut out, mp.coords.len().to_u32(), le)
+            for i in 0..mp.coords.len() {
+                let .Ok(c) = try mp.coords.get_4d(i) else { continue }
+                wkb_encode_geom(mut out, .Point(geo_geometry.Point { coord: .Some(c), dim }), le)
+            }
+        }
+        .MultiLineString(mls) => {
+            wkb_push_u32(mut out, wkb_iso_code(5, dim), le)
+            wkb_push_u32(mut out, mls.parts.len().to_u32(), le)
+            for i in 0..mls.parts.len() {
+                wkb_encode_geom(mut out, .LineString(geo_geometry.LineString { coords: mls.parts[i].clone() }), le)
+            }
+        }
+        .MultiPolygon(mp) => {
+            wkb_push_u32(mut out, wkb_iso_code(6, dim), le)
+            wkb_push_u32(mut out, mp.polygons.len().to_u32(), le)
+            for i in 0..mp.polygons.len() {
+                wkb_encode_geom(mut out, .Polygon(mp.polygons[i].clone()), le)
+            }
+        }
+        .GeometryCollection(gc) => {
+            wkb_push_u32(mut out, wkb_iso_code(7, dim), le)
+            wkb_push_u32(mut out, gc.parts.len().to_u32(), le)
+            for i in 0..gc.parts.len() {
+                wkb_encode_geom(mut out, gc.parts[i], le)
+            }
+        }
+    }
+}
+
+/// Encodes any `geo_geometry.Geometry` into canonical ISO WKB (`little_endian = true` for NDR).
+pub fn to_wkb(g: geo_geometry.Geometry, little_endian: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    wkb_encode_geom(mut out, g, little_endian)
+    out.into_vec()
+}

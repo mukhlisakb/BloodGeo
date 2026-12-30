@@ -1,0 +1,32 @@
+namespace geo_vector
+
+test "Feature properties, FeatureCollection bbox aggregation, and spatial filtering" {
+    let fc = FeatureCollection.new(geo_core.Crs.wgs84())
+    assert fc.is_empty()
+
+    let f1 = Feature.with_id(.Int(1), .Some(geo_geometry.Geometry.point(10.0, 20.0)?))
+    f1.set_prop("name", .Str("Alpha"))
+    f1.set_prop("score", .Float(9.5))
+    fc.push(move f1)
+
+    let f2 = Feature.with_id(.Str("b2"), .Some(geo_geometry.Geometry.point(50.0, 60.0)?))
+    f2.set_prop("name", .Str("Beta"))
+    fc.push(move f2)
+
+    assert fc.len() == 2
+    assert fc.bbox == .Some(geo_core.BBox { min_x: 10.0, min_y: 20.0, max_x: 50.0, max_y: 60.0 })
+    assert fc.features[0].get_prop_cloned("name") == .Some(.Str("Alpha"))
+
+    let qbox = geo_core.BBox.new(0.0, 0.0, 25.0, 25.0)?
+    let hits = fc.filter_bbox_indices(qbox)
+    assert hits == [0]
+
+    let qpoly = geo_geometry.Geometry.polygon_2d([
+        geo_core.Coord2D { x: 40.0, y: 50.0 },
+        geo_core.Coord2D { x: 60.0, y: 50.0 },
+        geo_core.Coord2D { x: 60.0, y: 70.0 },
+        geo_core.Coord2D { x: 40.0, y: 70.0 },
+    ], [])?
+    let ihits = fc.filter_intersects_indices(qpoly)
+    assert ihits == [1]
+}

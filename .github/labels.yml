@@ -1,0 +1,30 @@
+- name: bug
+  color: "d73a4a"
+  description: Something isn't working
+- name: enhancement
+  color: "a2eeef"
+  description: New feature or geospatial capability
+- name: security
+  color: "b60205"
+  description: Untrusted input parsing, bounds, or memory safety
+- name: performance
+  color: "fbca04"
+  description: Benchmarks, SIMD, parallelism, or memory optimization
+- name: conformance
+  color: "0e8a16"
+  description: OGC / ISO / GeoTIFF / RFC 7946 / GEOS / PROJ / GDAL parity
+- name: pkg:core
+  color: "1d76db"
+  description: pkg/geo_core & pkg/geo_numeric
+- name: pkg:raster
+  color: "0052cc"
+  description: pkg/geo_raster
+- name: pkg:geometry
+  color: "5319e7"
+  description: pkg/geo_geometry & pkg/geo_vector
+- name: pkg:io
+  color: "006b75"
+  description: pkg/geo_io & format drivers
+- name: ci
+  color: "ededed"
+  description: GitHub Actions CI & release engineering

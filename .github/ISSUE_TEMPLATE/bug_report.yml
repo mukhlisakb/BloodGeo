@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a bug, numerical discrepancy, parser crash, or unexpected behavior in BloodGeo.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in BloodGeo. Please include minimal reproducible inputs and your Blood compiler version.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you start
+      options:
+        - label: I searched existing issues and did not find a duplicate.
+          required: true
+        - label: This is not a security vulnerability (report security bugs privately via GitHub Security Advisories).
+          required: true
+  - type: dropdown
+    id: package
+    attributes:
+      label: Affected package
+      options:
+        - pkg/geo_core
+        - pkg/geo_numeric
+        - pkg/geo_raster
+        - pkg/geo_geometry
+        - pkg/geo_vector
+        - pkg/geo_io
+        - pkg/geo_crs
+        - pkg/geo_index
+        - pkg/geo_remote
+        - cli
+        - Other / Workspace
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Concise description of the bug, compiler error, trap, or numerical mismatch.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `blood test ...`
+        2. Input geometry / raster / file snippet
+        3. Observed error or diff
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior (and reference oracle if applicable)
+      description: What should have happened (e.g., matching GDAL/GEOS/PROJ/NumPy output).
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: Output of `blood --version` and OS/architecture.
+      placeholder: "blood 0.0.27 / macOS 15 arm64"
+    validations:
+      required: true

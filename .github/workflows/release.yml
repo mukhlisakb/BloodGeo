@@ -1,0 +1,254 @@
+name: Release BloodGeo
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  release:
+    types: [published]
+  # Build-only trial run before cutting a tag. Publishing/upload steps below
+  # are gated on tag/release events so workflow_dispatch never mutates releases.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Simulated tag name for dry-run archive naming (e.g. v0.1.0-rc.1)"
+        required: false
+        default: "v0.0.0-dryrun"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.27"
+
+jobs:
+  validate-tag:
+    name: Validate Tag & Package Versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag and validate pkg/* versions
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
+            tag="${{ github.event.release.tag_name }}"
+            publish="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            publish="true"
+          else
+            tag="${{ inputs.tag || 'v0.0.0-dryrun' }}"
+            publish="false"
+          fi
+
+          version="${tag#v}"
+          base_version="${version%%-*}"
+          is_pre="false"
+          if [[ "$version" == *-* ]]; then
+            is_pre="true"
+          fi
+
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${is_pre}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${publish}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$publish" == "true" ]]; then
+            for manifest in pkg/*/package.blood; do
+              pkg_ver="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest" | head -n 1)"
+              if [[ "$pkg_ver" != "$base_version" ]]; then
+                echo "ERROR: ${manifest} declares version '${pkg_ver}', expected '${base_version}' for tag '${tag}'"
+                exit 1
+              fi
+            done
+            echo "OK: all pkg/*/package.blood manifests match version ${base_version}"
+          else
+            echo "Dry-run mode (${tag}): skipping strict tag-to-manifest version lock check"
+          fi
+
+  build-and-verify:
+    name: Verify & Package (${{ matrix.name }})
+    needs: validate-tag
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64
+            os: ubuntu-24.04
+            blood_host: linux-x86_64
+          - name: macOS arm64
+            os: macos-15
+            blood_host: macos-arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          host="${{ matrix.blood_host }}"
+          archive="blood-${ver}-${host}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256
+            else shasum -a 256 -c archive.sha256; fi
+          )
+          install_dir="${HOME}/.blood-ci"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          tar -xzf "${tmp}/${archive}" -C "$install_dir"
+          echo "${install_dir}" >> "$GITHUB_PATH"
+          "${install_dir}/blood" --version
+
+      - name: Full verification gate
+        run: |
+          blood check
+          blood lint
+          blood test
+          blood bench --samples 5
+
+      - name: Build release package archive & benchmark report
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.validate-tag.outputs.tag }}"
+          host="${{ matrix.blood_host }}"
+          mkdir -p dist
+          tar -czf "dist/bloodgeo-${tag}-pkg-src.tar.gz" \
+            workspace.blood package.lock README.md CHANGELOG.md LICENSE* pkg/ 2>/dev/null || \
+          tar -czf "dist/bloodgeo-${tag}-pkg-src.tar.gz" \
+            workspace.blood package.lock README.md CHANGELOG.md pkg/
+          blood bench --samples 5 > "dist/bloodgeo-${tag}-bench-${host}.txt"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.blood_host }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Create / Update GitHub Release & Checksums
+    needs: [validate-tag, build-and-verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: incoming
+
+      - name: Assemble release assets and SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.validate-tag.outputs.tag }}"
+          mkdir -p release-assets
+          cp incoming/release-linux-x86_64/bloodgeo-${tag}-pkg-src.tar.gz release-assets/
+          cp incoming/release-linux-x86_64/bloodgeo-${tag}-bench-linux-x86_64.txt release-assets/
+          cp incoming/release-macos-arm64/bloodgeo-${tag}-bench-macos-arm64.txt release-assets/
+          (
+            cd release-assets
+            sha256sum * > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Generate Blood package installation notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.validate-tag.outputs.tag }}"
+          repo="${{ github.repository }}"
+          cat > release-notes.md <<EOF
+          ## BloodGeo ${tag}
+
+          Pinned Blood toolchain: \`${BLOOD_VERSION}\`.
+
+          ### Install BloodGeo Packages via \`blood pkg\`
+
+          Blood packages are fetched directly from tagged Git releases:
+
+          \`\`\`sh
+          # Pure geospatial packages (caps: [])
+          blood pkg add github:${repo}@${tag} --path pkg/geo_core
+          blood pkg add github:${repo}@${tag} --path pkg/geo_numeric
+          blood pkg add github:${repo}@${tag} --path pkg/geo_raster
+          blood pkg add github:${repo}@${tag} --path pkg/geo_geometry
+          blood pkg add github:${repo}@${tag} --path pkg/geo_vector
+
+          # Raster & vector I/O drivers (requires .Fs)
+          blood pkg add github:${repo}@${tag} --path pkg/geo_io --caps .Fs
+          \`\`\`
+
+          ### Verification Checksums
+          Verify downloaded release archives with \`sha256sum -c SHA256SUMS.txt\`.
+          EOF
+
+      - name: Upload dry-run release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-final-bundle
+          path: |
+            release-assets/*
+            release-notes.md
+
+      - name: Create or update GitHub Release
+        if: needs.validate-tag.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate-tag.outputs.tag }}
+          IS_PRE: ${{ needs.validate-tag.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            pre_flag=""
+            if [[ "$IS_PRE" == "true" ]]; then
+              pre_flag="--prerelease"
+            fi
+            gh release create "$TAG" release-assets/* \
+              --title "BloodGeo ${TAG}" \
+              --notes-file release-notes.md \
+              --generate-notes \
+              $pre_flag
+          fi

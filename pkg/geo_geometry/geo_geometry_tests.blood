@@ -1,0 +1,154 @@
+namespace geo_geometry
+
+test "Shewchuk exact orient2d resolves near-collinear large-coordinate triangles" {
+    // Classic Shewchuk failure case for naive f64: near-collinear points at ~10^8 scale
+    let a = geo_core.Coord2D { x: 0.0, y: 0.0 }
+    let b = geo_core.Coord2D { x: 1e8, y: 1e8 }
+    let c_left = geo_core.Coord2D { x: 2e8, y: 2e8 + 1e-6 }
+    let c_right = geo_core.Coord2D { x: 2e8, y: 2e8 - 1e-6 }
+    let c_exact = geo_core.Coord2D { x: 2e8, y: 2e8 }
+    assert orient2d(a, b, c_left) == 1i8
+    assert orient2d(a, b, c_right) == -1i8
+    assert orient2d(a, b, c_exact) == 0i8
+
+    // Crossing vs touching vs disjoint segments
+    assert segments_intersect(
+        geo_core.Coord2D { x: 0.0, y: 0.0 }, geo_core.Coord2D { x: 10.0, y: 10.0 },
+        geo_core.Coord2D { x: 0.0, y: 10.0 }, geo_core.Coord2D { x: 10.0, y: 0.0 },
+    )
+    assert segments_intersect(
+        geo_core.Coord2D { x: 0.0, y: 0.0 }, geo_core.Coord2D { x: 5.0, y: 0.0 },
+        geo_core.Coord2D { x: 5.0, y: 0.0 }, geo_core.Coord2D { x: 10.0, y: 0.0 },
+    )
+    assert !segments_intersect(
+        geo_core.Coord2D { x: 0.0, y: 0.0 }, geo_core.Coord2D { x: 5.0, y: 0.0 },
+        geo_core.Coord2D { x: 6.0, y: 0.0 }, geo_core.Coord2D { x: 10.0, y: 0.0 },
+    )
+}
+
+test "Measurements: area with hole, UTM precision, length, centroid, and distance" {
+    // 10x10 square shifted to UTM (500000, 4500000) with a 4x4 centered hole -> area = 100 - 16 = 84
+    let ox = 500000.0
+    let oy = 4500000.0
+    let ext = LinearRing.from_2d_auto_close([
+        geo_core.Coord2D { x: ox, y: oy },
+        geo_core.Coord2D { x: ox + 10.0, y: oy },
+        geo_core.Coord2D { x: ox + 10.0, y: oy + 10.0 },
+        geo_core.Coord2D { x: ox, y: oy + 10.0 },
+    ])?
+    let hole = LinearRing.from_2d_auto_close([
+        geo_core.Coord2D { x: ox + 3.0, y: oy + 3.0 },
+        geo_core.Coord2D { x: ox + 3.0, y: oy + 7.0 },
+        geo_core.Coord2D { x: ox + 7.0, y: oy + 7.0 },
+        geo_core.Coord2D { x: ox + 7.0, y: oy + 3.0 },
+    ])?
+    let poly = Geometry.Polygon(Polygon.new(move ext, [move hole]))
+    assert (planar_area(poly) - 84.0).abs() < 1e-11
+    assert (planar_perimeter(poly) - 56.0).abs() < 1e-11
+    assert planar_length(poly) == 0.0
+
+    let .Some(ctr) = centroid(poly) else { assert false; return }
+    assert (ctr.x - (ox + 5.0)).abs() < 1e-10
+    assert (ctr.y - (oy + 5.0)).abs() < 1e-10
+
+    // Point inside hole is NOT within polygon; distance to hole boundary is 2.0
+    let p_hole = Geometry.point(ox + 5.0, oy + 5.0)?
+    assert !intersects(p_hole, poly) && disjoint(p_hole, poly)
+    assert (planar_distance(p_hole, poly)? - 2.0).abs() < 1e-10
+
+    // Point in solid ring interior IS within polygon
+    let p_in = Geometry.point(ox + 1.0, oy + 1.0)?
+    assert intersects(p_in, poly) && within(p_in, poly) && contains(poly, p_in)
+    assert planar_distance(p_in, poly)? == 0.0
+
+    // Point on boundary intersects, but is NOT within (OGC SF boundary rule)
+    let p_bnd = Geometry.point(ox, oy + 5.0)?
+    assert intersects(p_bnd, poly) && !within(p_bnd, poly)
+}
+
+test "Topology validation and Andrew monotone chain convex hull" {
+    // Valid polygon
+    let good = Geometry.polygon_2d([
+        geo_core.Coord2D { x: 0.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 10.0 },
+        geo_core.Coord2D { x: 0.0, y: 10.0 },
+    ], [])?
+    assert validate(good) == .Valid
+
+    // Self-intersecting bowtie polygon MUST fail validation
+    let bowtie = Geometry.polygon_2d([
+        geo_core.Coord2D { x: 0.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 10.0 },
+        geo_core.Coord2D { x: 10.0, y: 0.0 },
+        geo_core.Coord2D { x: 0.0, y: 10.0 },
+    ], [])?
+    assert validate(bowtie) == .RingSelfIntersection
+
+    // Hole outside exterior MUST fail validation
+    let outside_hole = LinearRing.from_2d_auto_close([
+        geo_core.Coord2D { x: 20.0, y: 20.0 },
+        geo_core.Coord2D { x: 22.0, y: 20.0 },
+        geo_core.Coord2D { x: 22.0, y: 22.0 },
+        geo_core.Coord2D { x: 20.0, y: 22.0 },
+    ])?
+    let bad_hole = Geometry.polygon_2d([
+        geo_core.Coord2D { x: 0.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 10.0 },
+        geo_core.Coord2D { x: 0.0, y: 10.0 },
+    ], [move outside_hole])?
+    assert validate(bad_hole) == .HoleOutsideExterior
+
+    // Convex hull of L-shape (0,0)-(10,0)-(10,2)-(2,2)-(2,10)-(0,10) is pentagon with area 100 - 0.5*8*8 = 68
+    let lshape = Geometry.polygon_2d([
+        geo_core.Coord2D { x: 0.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 2.0 },
+        geo_core.Coord2D { x: 2.0, y: 2.0 },
+        geo_core.Coord2D { x: 2.0, y: 10.0 },
+        geo_core.Coord2D { x: 0.0, y: 10.0 },
+    ], [])?
+    let hull = convex_hull(lshape)?
+    assert (planar_area(hull) - 68.0).abs() < 1e-11
+    assert validate(hull) == .Valid
+}
+
+test "property: convex_hull contains or covers all input points" {
+    verify.property(seed: 505, trials: 80) { mut t =>
+        let n = t.pick(20) + 3
+        let pts = Vec.with_capacity<geo_core.Coord2D>(n)
+        for _i in 0..n {
+            let x = t.pick(1000).to_f64() - 500.0
+            let y = t.pick(1000).to_f64() - 500.0
+            pts.push(geo_core.Coord2D { x, y })
+        }
+        let .Ok(seq) = try CoordSeq.from_2d(pts) else { return false }
+        let mp = Geometry.MultiPoint(MultiPoint { coords: seq })
+        let .Ok(hull) = try convex_hull(mp) else { return false }
+        for i in 0..pts.len() {
+            let .Ok(pt) = try Geometry.point(pts[i].x, pts[i].y) else { return false }
+            if !intersects(pt, hull) { return false }
+        }
+        true
+    }
+}
+
+/// Phase 3a geometry microbenchmark: point-in-polygon over a 64-vertex ring.
+pub fn bench_pip_64v(mut b: std.perf.Bencher) -> u64 {
+    let pts = Vec.with_capacity<geo_core.Coord2D>(65)
+    for i in 0..64 {
+        let ang = (i.to_f64() / 64.0) * std.f64.TAU
+        pts.push(geo_core.Coord2D { x: std.f64.cos(ang) * 100.0, y: std.f64.sin(ang) * 100.0 })
+    }
+    let .Ok(ring) = try LinearRing.from_2d_auto_close(pts) else { return 0 }
+    let poly = Polygon.new(move ring, [])
+    let acc: u64 = 0
+    while b.step() {
+        for k in 0..256 {
+            let p = geo_core.Coord2D { x: (k.to_f64() - 128.0) * 1.1, y: 12.5 }
+            if point_in_polygon(p, poly) { acc += 1 }
+        }
+    }
+    acc
+}

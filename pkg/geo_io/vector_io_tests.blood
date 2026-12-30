@@ -1,0 +1,129 @@
+namespace geo_io
+
+test "WKT roundtrip across all 8 OGC types, EMPTY, and Z/ZM dimensions" {
+    let lim = geo_core.ParseLimits.default()
+    let samples: [str; 10] = [
+        "POINT (12.5 -6.25)",
+        "POINT Z (1 2 3.5)",
+        "POINT EMPTY",
+        "MULTIPOINT ((0 0), (10 20))",
+        "LINESTRING (0 0, 5 5, 10 0)",
+        "MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))",
+        "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 2 4, 4 4, 4 2, 2 2))",
+        "MULTIPOLYGON (((0 0, 2 0, 2 2, 0 2, 0 0)), ((5 5, 8 5, 8 8, 5 8, 5 5)))",
+        "GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (0 0, 3 4))",
+        "POLYGON EMPTY",
+    ]
+    for i in 0..samples.len() {
+        let g1 = from_wkt(samples[i], lim)?
+        let wkt = to_wkt(g1)
+        let g2 = from_wkt(wkt, lim)?
+        assert g1 == g2
+    }
+    // Also accept unparenthesized MultiPoint syntax
+    let mp_alt = from_wkt("MULTIPOINT (1 2, 3 4)", lim)?
+    assert mp_alt == from_wkt("MULTIPOINT ((1 2), (3 4))", lim)?
+}
+
+test "WKB roundtrip in both Little-Endian (NDR) and Big-Endian (XDR) plus Z dimension" {
+    let lim = geo_core.ParseLimits.default()
+    let poly = from_wkt("POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 2 4, 4 4, 4 2, 2 2))", lim)?
+    let gc = from_wkt("GEOMETRYCOLLECTION (POINT Z (1 2 3), LINESTRING (0 0, 5 5))", lim)?
+
+    let wkb_le = to_wkb(poly, true)
+    let wkb_be = to_wkb(poly, false)
+    assert from_wkb(wkb_le, lim)? == poly
+    assert from_wkb(wkb_be, lim)? == poly
+
+    let gc_le = to_wkb(gc, true)
+    let gc_be = to_wkb(gc, false)
+    assert from_wkb(gc_le, lim)? == gc
+    assert from_wkb(gc_be, lim)? == gc
+}
+
+test "RFC 7946 GeoJSON FeatureCollection roundtrip and right-hand-rule polygon winding" {
+    let lim = geo_core.ParseLimits.default()
+    // Clockwise exterior polygon input should be serialized CCW per RFC 7946 Section 3.1.6!
+    let cw_poly = from_wkt("POLYGON ((0 0, 0 10, 10 10, 10 0, 0 0))", lim)?
+    let gj_str = to_geojson_geometry(cw_poly)
+    let parsed = from_geojson_geometry(gj_str, lim)?
+    if parsed is .Polygon(p) {
+        assert geo_geometry.ring_is_ccw(p.exterior)
+        assert (geo_geometry.polygon_area(p) - 100.0).abs() < 1e-12
+    } else {
+        assert false
+    }
+
+    let fc = geo_vector.FeatureCollection.new(geo_core.Crs.wgs84())
+    let f1 = geo_vector.Feature.with_id(.Str("feat-1"), .Some(from_wkt("POINT (106.8456 -6.2088)", lim)?))
+    f1.set_prop("city", .Str("Jakarta"))
+    f1.set_prop("pop", .Int(10560000))
+    f1.set_prop("capital", .Bool(true))
+    fc.push(move f1)
+
+    let json = to_geojson(fc)
+    let fc2 = from_geojson(json, lim)?
+    assert fc2.len() == 1
+    assert fc2.features[0].id == .Some(.Str("feat-1"))
+    assert fc2.features[0].get_prop_cloned("city") == .Some(.Str("Jakarta"))
+    assert fc2.features[0].get_prop_cloned("pop") == .Some(.Int(10560000))
+    assert fc2.features[0].get_prop_cloned("capital") == .Some(.Bool(true))
+}
+
+test "Spatial CSV XY and WKT roundtrip via Blood csv package" {
+    let lim = geo_core.ParseLimits.default()
+    let xy_csv = "id,lon,lat,name\n1,106.8456,-6.2088,\"Jakarta, ID\"\n2,107.6191,-6.9175,Bandung\n"
+    let fc = parse_csv_features(xy_csv, .XY { x_col: "lon", y_col: "lat" }, lim)?
+    assert fc.len() == 2
+    assert fc.features[0].get_prop_cloned("name") == .Some(.Str("Jakarta, ID"))
+    if fc.features[1].geometry is .Some(.Point(p)) && p.coord is .Some(c) {
+        assert (c.x - 107.6191).abs() < 1e-12 && (c.y - (-6.9175)).abs() < 1e-12
+    } else {
+        assert false
+    }
+
+    let wkt_csv = encode_csv_wkt(fc, ["id", "name"])
+    let fc2 = parse_csv_features(wkt_csv, .Wkt { col: "wkt" }, lim)?
+    assert fc2.len() == 2 && fc2.features[0].geometry == fc.features[0].geometry
+    assert fc2.features[0].get_prop_cloned("name") == .Some(.Str("Jakarta, ID"))
+}
+
+test "Adversarial vector security: WKB vertex-bomb OOM & WKT/GeoJSON depth exhaustion" {
+    let lim = geo_core.ParseLimits { max_geometry_depth: 4, max_vertices_per_geometry: 1000, ..geo_core.ParseLimits.default() }
+
+    // WKB LineString claiming 4,000,000,000 points inside a 9-byte buffer MUST reject before alloc
+    let bomb = std.bytes.Bytes.with_capacity(9)
+    bomb.push_byte(1) // LE
+    bomb.push_u32_le(2) // LineString
+    bomb.push_u32_le(4_000_000_000)
+    let bomb_err = try { let _ = from_wkb(bomb.view_of(), lim)?; false } catch { IoError.UnexpectedEof | IoError.LimitExceeded => true, _ => ? }
+    assert bomb_err
+
+    // Deeply nested WKT GeometryCollection exceeding max_geometry_depth (4)
+    let deep_wkt = "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(0 0))))))"
+    let depth_err = try { let _ = from_wkt(deep_wkt, lim)?; false } catch { IoError.LimitExceeded => true, _ => ? }
+    assert depth_err
+
+    // Deeply nested GeoJSON GeometryCollection exceeding max_geometry_depth (4)
+    let deep_gj = r#"{"type":"GeometryCollection","geometries":[{"type":"GeometryCollection","geometries":[{"type":"GeometryCollection","geometries":[{"type":"GeometryCollection","geometries":[{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[0,0]}]}]}]}]}]}"#
+    let gj_depth_err = try { let _ = from_geojson_geometry(deep_gj, lim)?; false } catch { IoError.LimitExceeded => true, _ => ? }
+    assert gj_depth_err
+}
+
+/// VM fuzz target: arbitrary untrusted bytes MUST never trap in WKB, WKT, or GeoJSON parsers.
+test "fuzz: WKB, WKT, and GeoJSON parsers never trap on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n = t.pick(96)
+    let buf = Vec.with_capacity<u8>(n)
+    for _i in 0..n {
+        buf.push(t.pick(256).to_u8())
+    }
+    let lim = geo_core.ParseLimits { max_geometry_depth: 8, max_vertices_per_geometry: 256, ..geo_core.ParseLimits.default() }
+    let r1 = try from_wkb(buf, lim)
+    let r2 = try from_geojson(buf, lim)
+    let r3: Result<geo_geometry.Geometry, IoError> = match (try std.text.from_utf8_slice(buf)) {
+        .Ok(s) => try from_wkt(s, lim)
+        .Err(_) => .Err(IoError.InvalidUtf8)
+    }
+    assert (r1.is_ok() || r1.is_err()) && (r2.is_ok() || r2.is_err()) && (r3.is_ok() || r3.is_err())
+}

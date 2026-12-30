@@ -1,0 +1,440 @@
+namespace geo_io
+
+// ============================================================================
+// OGC Simple Features WKT Parser & Serializer
+// Supports all 8 types, EMPTY, Z/M/ZM, case-insensitive tags, depth & vertex limits.
+// ============================================================================
+
+priv struct WktParser {
+    src: view str
+    bytes: [u8]
+    pos: u64
+    limits: geo_core.ParseLimits
+    vertices_seen: u64
+}
+
+priv fn wkt_skip_ws(mut p: WktParser) {
+    let n = p.bytes.len()
+    while p.pos < n {
+        let b = p.bytes[p.pos]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn wkt_peek(mut p: WktParser) -> Option<u8> {
+    wkt_skip_ws(mut p)
+    if p.pos < p.bytes.len() { .Some(p.bytes[p.pos]) } else { .None }
+}
+
+priv fn wkt_expect_char(mut p: WktParser, ch: u8) -> () fails { IoError } {
+    wkt_skip_ws(mut p)
+    if p.pos >= p.bytes.len() || p.bytes[p.pos] != ch {
+        fail .ParseError
+    }
+    p.pos += 1
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn wkt_read_word(mut p: WktParser) -> str fails { IoError } {
+    wkt_skip_ws(mut p)
+    let start = p.pos
+    while p.pos < p.bytes.len() && is_ascii_alpha(p.bytes[p.pos]) {
+        p.pos += 1
+    }
+    if p.pos == start {
+        fail .ParseError
+    }
+    let raw_word: str = p.src[start..p.pos].clone()
+    std.text.ascii_lower_str(raw_word)
+}
+
+priv fn is_num_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E'
+}
+
+priv fn wkt_read_f64(mut p: WktParser) -> f64 fails { IoError } {
+    wkt_skip_ws(mut p)
+    let start = p.pos
+    while p.pos < p.bytes.len() && is_num_char(p.bytes[p.pos]) {
+        p.pos += 1
+    }
+    if p.pos == start {
+        fail .ParseError
+    }
+    let v = try { std.num.parse_f64(p.src[start..p.pos])? } catch { _ => fail .ParseError }
+    if !v.is_finite() {
+        fail .ParseError
+    }
+    v
+}
+
+priv fn wkt_parse_dim_opt(mut p: WktParser) -> geo_core.CoordDim {
+    wkt_skip_ws(mut p)
+    let saved = p.pos
+    let .Ok(word) = try wkt_read_word(mut p) else {
+        p.pos = saved
+        return .XY
+    }
+    if word == "z" {
+        .XYZ
+    } else if word == "m" {
+        .XYM
+    } else if word == "zm" {
+        .XYZM
+    } else {
+        p.pos = saved
+        .XY
+    }
+}
+
+priv fn wkt_try_empty(mut p: WktParser) -> bool {
+    wkt_skip_ws(mut p)
+    let saved = p.pos
+    let .Ok(word) = try wkt_read_word(mut p) else {
+        p.pos = saved
+        return false
+    }
+    if word == "empty" {
+        true
+    } else {
+        p.pos = saved
+        false
+    }
+}
+
+priv fn wkt_read_coord(mut p: WktParser, dim: geo_core.CoordDim) -> (geo_core.Coord4D, geo_core.CoordDim) fails { IoError } {
+    p.vertices_seen += 1
+    if p.vertices_seen > p.limits.max_vertices_per_geometry {
+        fail .LimitExceeded
+    }
+    let x = wkt_read_f64(mut p)?
+    let y = wkt_read_f64(mut p)?
+    match dim {
+        .XY => {
+            // Also accept implicit 3rd/4th ordinate (e.g., POINT(1 2 3)) when present.
+            if wkt_peek(mut p) is .Some(b) && is_num_char(b) {
+                let z = wkt_read_f64(mut p)?
+                if wkt_peek(mut p) is .Some(b2) && is_num_char(b2) {
+                    let m = wkt_read_f64(mut p)?
+                    (geo_core.Coord4D { x, y, z, m }, .XYZM)
+                } else {
+                    (geo_core.Coord4D { x, y, z, m: 0.0 }, .XYZ)
+                }
+            } else {
+                (geo_core.Coord4D { x, y, z: 0.0, m: 0.0 }, .XY)
+            }
+        }
+        .XYZ => {
+            let z = wkt_read_f64(mut p)?
+            (geo_core.Coord4D { x, y, z, m: 0.0 }, .XYZ)
+        }
+        .XYM => {
+            let m = wkt_read_f64(mut p)?
+            (geo_core.Coord4D { x, y, z: 0.0, m }, .XYM)
+        }
+        .XYZM => {
+            let z = wkt_read_f64(mut p)?
+            let m = wkt_read_f64(mut p)?
+            (geo_core.Coord4D { x, y, z, m }, .XYZM)
+        }
+    }
+}
+
+priv fn wkt_read_coord_seq(mut p: WktParser, dim: geo_core.CoordDim) -> geo_geometry.CoordSeq fails { IoError } {
+    wkt_expect_char(mut p, '(')?
+    let (c0, actual_dim) = wkt_read_coord(mut p, dim)?
+    let seq = geo_geometry.CoordSeq.new(actual_dim)
+    try { seq.push_4d(c0)? } catch { e => fail .Geo(e) }
+    while wkt_peek(mut p) == .Some(',') {
+        p.pos += 1
+        let (c, _) = wkt_read_coord(mut p, actual_dim)?
+        try { seq.push_4d(c)? } catch { e => fail .Geo(e) }
+    }
+    wkt_expect_char(mut p, ')')?
+    seq
+}
+
+priv fn wkt_read_polygon_body(mut p: WktParser, dim: geo_core.CoordDim) -> geo_geometry.Polygon fails { IoError } {
+    wkt_expect_char(mut p, '(')?
+    let ext_seq = wkt_read_coord_seq(mut p, dim)?
+    let ext_dim = ext_seq.dim
+    let ext = try { geo_geometry.LinearRing.from_coords(move ext_seq)? } catch { e => fail .Geo(e) }
+    let holes = Vec.new<geo_geometry.LinearRing>()
+    while wkt_peek(mut p) == .Some(',') {
+        p.pos += 1
+        let hseq = wkt_read_coord_seq(mut p, ext_dim)?
+        let hr = try { geo_geometry.LinearRing.from_coords(move hseq)? } catch { e => fail .Geo(e) }
+        holes.push(move hr)
+    }
+    wkt_expect_char(mut p, ')')?
+    geo_geometry.Polygon.new(move ext, move holes)
+}
+
+priv fn wkt_parse_geom(mut p: WktParser, depth: u32) -> geo_geometry.Geometry fails { IoError } {
+    if depth > p.limits.max_geometry_depth {
+        fail .LimitExceeded
+    }
+    let kind = wkt_read_word(mut p)?
+    let dim = wkt_parse_dim_opt(mut p)
+    if wkt_try_empty(mut p) {
+        return match kind {
+            "point" => .Point(geo_geometry.Point.empty(dim))
+            "multipoint" => .MultiPoint(geo_geometry.MultiPoint { coords: geo_geometry.CoordSeq.new(dim) })
+            "linestring" => .LineString(geo_geometry.LineString { coords: geo_geometry.CoordSeq.new(dim) })
+            "linearring" => .LinearRing(geo_geometry.LinearRing { coords: geo_geometry.CoordSeq.new(dim) })
+            "multilinestring" => .MultiLineString(geo_geometry.MultiLineString { parts: [], dim })
+            "polygon" => .Polygon(geo_geometry.Polygon.empty(dim))
+            "multipolygon" => .MultiPolygon(geo_geometry.MultiPolygon { polygons: [], dim })
+            "geometrycollection" => .GeometryCollection(geo_geometry.GeometryCollection { parts: [], dim })
+            _ => fail .ParseError
+        }
+    }
+
+    match kind {
+        "point" => {
+            wkt_expect_char(mut p, '(')?
+            let (c, adim) = wkt_read_coord(mut p, dim)?
+            wkt_expect_char(mut p, ')')?
+            .Point(geo_geometry.Point { coord: .Some(c), dim: adim })
+        }
+        "multipoint" => {
+            wkt_expect_char(mut p, '(')?
+            let seq = geo_geometry.CoordSeq.new(dim)
+            let first = true
+            while true {
+                if !first {
+                    if wkt_peek(mut p) == .Some(',') {
+                        p.pos += 1
+                    } else {
+                        break
+                    }
+                }
+                first = false
+                if wkt_peek(mut p) == .Some('(') {
+                    p.pos += 1
+                    let (c, adim) = wkt_read_coord(mut p, seq.dim)?
+                    wkt_expect_char(mut p, ')')?
+                    if seq.is_empty() && adim != seq.dim {
+                        seq = geo_geometry.CoordSeq.new(adim)
+                    }
+                    try { seq.push_4d(c)? } catch { e => fail .Geo(e) }
+                } else {
+                    let (c, adim) = wkt_read_coord(mut p, seq.dim)?
+                    if seq.is_empty() && adim != seq.dim {
+                        seq = geo_geometry.CoordSeq.new(adim)
+                    }
+                    try { seq.push_4d(c)? } catch { e => fail .Geo(e) }
+                }
+            }
+            wkt_expect_char(mut p, ')')?
+            .MultiPoint(geo_geometry.MultiPoint { coords: seq })
+        }
+        "linestring" => {
+            let seq = wkt_read_coord_seq(mut p, dim)?
+            .LineString(geo_geometry.LineString { coords: seq })
+        }
+        "linearring" => {
+            let seq = wkt_read_coord_seq(mut p, dim)?
+            let lr = try { geo_geometry.LinearRing.from_coords(move seq)? } catch { e => fail .Geo(e) }
+            .LinearRing(lr)
+        }
+        "multilinestring" => {
+            wkt_expect_char(mut p, '(')?
+            let parts = Vec.new<geo_geometry.CoordSeq>()
+            let first = wkt_read_coord_seq(mut p, dim)?
+            let adim = first.dim
+            parts.push(move first)
+            while wkt_peek(mut p) == .Some(',') {
+                p.pos += 1
+                parts.push(wkt_read_coord_seq(mut p, adim)?)
+            }
+            wkt_expect_char(mut p, ')')?
+            .MultiLineString(geo_geometry.MultiLineString { parts, dim: adim })
+        }
+        "polygon" => {
+            .Polygon(wkt_read_polygon_body(mut p, dim)?)
+        }
+        "multipolygon" => {
+            wkt_expect_char(mut p, '(')?
+            let polys = Vec.new<geo_geometry.Polygon>()
+            let first = wkt_read_polygon_body(mut p, dim)?
+            let adim = first.dim
+            polys.push(move first)
+            while wkt_peek(mut p) == .Some(',') {
+                p.pos += 1
+                polys.push(wkt_read_polygon_body(mut p, adim)?)
+            }
+            wkt_expect_char(mut p, ')')?
+            .MultiPolygon(geo_geometry.MultiPolygon { polygons: polys, dim: adim })
+        }
+        "geometrycollection" => {
+            wkt_expect_char(mut p, '(')?
+            let parts = Vec.new<geo_geometry.Geometry>()
+            parts.push(wkt_parse_geom(mut p, depth + 1)?)
+            while wkt_peek(mut p) == .Some(',') {
+                p.pos += 1
+                parts.push(wkt_parse_geom(mut p, depth + 1)?)
+            }
+            wkt_expect_char(mut p, ')')?
+            .GeometryCollection(geo_geometry.GeometryCollection { parts, dim })
+        }
+        _ => fail .ParseError
+    }
+}
+
+/// Parses an OGC WKT string into a `geo_geometry.Geometry`, enforcing `limits`.
+pub fn from_wkt(text: str, limits: geo_core.ParseLimits) -> geo_geometry.Geometry fails { IoError } {
+    let p = WktParser { src: text, bytes: text, pos: 0, limits, vertices_seen: 0 }
+    let g = wkt_parse_geom(mut p, 0)?
+    wkt_skip_ws(mut p)
+    if p.pos != p.bytes.len() {
+        fail .ParseError
+    }
+    g
+}
+
+priv fn wkt_dim_suffix(dim: geo_core.CoordDim) -> str {
+    match dim {
+        .XY => ""
+        .XYZ => " Z"
+        .XYM => " M"
+        .XYZM => " ZM"
+    }
+}
+
+priv fn wkt_push_coord(mut out: std.bytes.Bytes, c: geo_core.Coord4D, dim: geo_core.CoordDim) {
+    out.push_str("${c.x} ${c.y}")
+    match dim {
+        .XY => ()
+        .XYZ => out.push_str(" ${c.z}")
+        .XYM => out.push_str(" ${c.m}")
+        .XYZM => out.push_str(" ${c.z} ${c.m}")
+    }
+}
+
+priv fn wkt_push_seq(mut out: std.bytes.Bytes, seq: geo_geometry.CoordSeq) {
+    out.push_byte('(')
+    for i in 0..seq.len() {
+        if i > 0 { out.push_str(", ") }
+        let .Ok(c) = try seq.get_4d(i) else { continue }
+        wkt_push_coord(mut out, c, seq.dim)
+    }
+    out.push_byte(')')
+}
+
+priv fn wkt_push_poly_body(mut out: std.bytes.Bytes, poly: geo_geometry.Polygon) {
+    out.push_byte('(')
+    wkt_push_seq(mut out, poly.exterior.coords)
+    for h in 0..poly.holes.len() {
+        out.push_str(", ")
+        wkt_push_seq(mut out, poly.holes[h].coords)
+    }
+    out.push_byte(')')
+}
+
+priv fn wkt_write_geom(mut out: std.bytes.Bytes, g: geo_geometry.Geometry) {
+    let suf = wkt_dim_suffix(g.dim())
+    match g {
+        .Point(p) => {
+            if p.coord is .Some(c) {
+                out.push_str("POINT$suf (")
+                wkt_push_coord(mut out, c, p.dim)
+                out.push_byte(')')
+            } else {
+                out.push_str("POINT$suf EMPTY")
+            }
+        }
+        .MultiPoint(mp) => {
+            if mp.coords.is_empty() {
+                out.push_str("MULTIPOINT$suf EMPTY")
+            } else {
+                out.push_str("MULTIPOINT$suf (")
+                for i in 0..mp.coords.len() {
+                    if i > 0 { out.push_str(", ") }
+                    out.push_byte('(')
+                    let .Ok(c) = try mp.coords.get_4d(i) else { continue }
+                    wkt_push_coord(mut out, c, mp.coords.dim)
+                    out.push_byte(')')
+                }
+                out.push_byte(')')
+            }
+        }
+        .LineString(ls) => {
+            if ls.coords.is_empty() {
+                out.push_str("LINESTRING$suf EMPTY")
+            } else {
+                out.push_str("LINESTRING$suf ")
+                wkt_push_seq(mut out, ls.coords)
+            }
+        }
+        .LinearRing(lr) => {
+            if lr.coords.is_empty() {
+                out.push_str("LINEARRING$suf EMPTY")
+            } else {
+                out.push_str("LINEARRING$suf ")
+                wkt_push_seq(mut out, lr.coords)
+            }
+        }
+        .MultiLineString(mls) => {
+            if mls.parts.is_empty() {
+                out.push_str("MULTILINESTRING$suf EMPTY")
+            } else {
+                out.push_str("MULTILINESTRING$suf (")
+                for i in 0..mls.parts.len() {
+                    if i > 0 { out.push_str(", ") }
+                    wkt_push_seq(mut out, mls.parts[i])
+                }
+                out.push_byte(')')
+            }
+        }
+        .Polygon(poly) => {
+            if poly.is_empty() {
+                out.push_str("POLYGON$suf EMPTY")
+            } else {
+                out.push_str("POLYGON$suf ")
+                wkt_push_poly_body(mut out, poly)
+            }
+        }
+        .MultiPolygon(mp) => {
+            if mp.polygons.is_empty() {
+                out.push_str("MULTIPOLYGON$suf EMPTY")
+            } else {
+                out.push_str("MULTIPOLYGON$suf (")
+                for i in 0..mp.polygons.len() {
+                    if i > 0 { out.push_str(", ") }
+                    wkt_push_poly_body(mut out, mp.polygons[i])
+                }
+                out.push_byte(')')
+            }
+        }
+        .GeometryCollection(gc) => {
+            if gc.parts.is_empty() {
+                out.push_str("GEOMETRYCOLLECTION$suf EMPTY")
+            } else {
+                out.push_str("GEOMETRYCOLLECTION$suf (")
+                for i in 0..gc.parts.len() {
+                    if i > 0 { out.push_str(", ") }
+                    wkt_write_geom(mut out, gc.parts[i])
+                }
+                out.push_byte(')')
+            }
+        }
+    }
+}
+
+/// Serializes any `geo_geometry.Geometry` into canonical OGC Simple Features WKT.
+pub fn to_wkt(g: geo_geometry.Geometry) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    wkt_write_geom(mut out, g)
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}

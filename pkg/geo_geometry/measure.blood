@@ -1,0 +1,437 @@
+namespace geo_geometry
+
+/// Shifted Shoelace signed area of a closed or open ring (positive => CCW, negative => CW).
+/// Shifting by the first vertex `(x0, y0)` preserves full IEEE 754 precision at large UTM coordinates.
+pub fn ring_signed_area(coords: CoordSeq) -> f64 {
+    let n = coords.len()
+    if n < 3 {
+        return 0.0
+    }
+    let p0 = coords.at_2d_fast(0)
+    let sum: f64 = 0.0
+    let last = if coords.is_closed() { n - 1 } else { n }
+    for i in 0..last {
+        let j = if i + 1 == last { 0 } else { i + 1 }
+        let a = coords.at_2d_fast(i)
+        let b = coords.at_2d_fast(j)
+        let ax = a.x - p0.x
+        let ay = a.y - p0.y
+        let bx = b.x - p0.x
+        let by = b.y - p0.y
+        sum = sum + (ax * by - bx * ay)
+    }
+    0.5 * sum
+}
+
+pub fn ring_is_ccw(ring: LinearRing) -> bool {
+    ring_signed_area(ring.coords) > 0.0
+}
+
+/// Enforces canonical ring orientation (`exterior_ccw = true` matches RFC 7946 / OGC:
+/// exterior ring CCW, interior holes CW).
+pub fn orient_polygon(poly: Polygon, exterior_ccw: bool) -> Polygon {
+    if poly.is_empty() {
+        return poly.clone()
+    }
+    let ext_ccw = ring_is_ccw(poly.exterior)
+    let ext = if ext_ccw == exterior_ccw {
+        poly.exterior.clone()
+    } else {
+        LinearRing { coords: poly.exterior.coords.reversed() }
+    }
+    let holes = Vec.with_capacity<LinearRing>(poly.holes.len())
+    for i in 0..poly.holes.len() {
+        let h_ccw = ring_is_ccw(poly.holes[i])
+        if h_ccw != exterior_ccw {
+            holes.push(poly.holes[i].clone())
+        } else {
+            holes.push(LinearRing { coords: poly.holes[i].coords.reversed() })
+        }
+    }
+    Polygon { exterior: ext, holes, dim: poly.dim }
+}
+
+pub fn seq_length(coords: CoordSeq) -> f64 {
+    let n = coords.len()
+    if n < 2 {
+        return 0.0
+    }
+    let total: f64 = 0.0
+    for i in 0..(n - 1) {
+        total = total + geo_core.Coord2D.planar_distance(coords.at_2d_fast(i), coords.at_2d_fast(i + 1))
+    }
+    total
+}
+
+pub fn polygon_area(poly: Polygon) -> f64 {
+    if poly.is_empty() {
+        return 0.0
+    }
+    let a = ring_signed_area(poly.exterior.coords).abs()
+    for i in 0..poly.holes.len() {
+        a = a - ring_signed_area(poly.holes[i].coords).abs()
+    }
+    if a < 0.0 { 0.0 } else { a }
+}
+
+pub fn polygon_perimeter(poly: Polygon) -> f64 {
+    if poly.is_empty() {
+        return 0.0
+    }
+    let p = seq_length(poly.exterior.coords)
+    for i in 0..poly.holes.len() {
+        p = p + seq_length(poly.holes[i].coords)
+    }
+    p
+}
+
+/// Planar area per OGC Simple Features (0 for 0D/1D geometries).
+pub fn planar_area(g: Geometry) -> f64 {
+    match g {
+        .Point(_) | .MultiPoint(_) | .LineString(_) | .MultiLineString(_) | .LinearRing(_) => 0.0
+        .Polygon(poly) => polygon_area(poly)
+        .MultiPolygon(mp) => {
+            let total: f64 = 0.0
+            for i in 0..mp.polygons.len() {
+                total = total + polygon_area(mp.polygons[i])
+            }
+            total
+        }
+        .GeometryCollection(gc) => {
+            let total: f64 = 0.0
+            for i in 0..gc.parts.len() {
+                total = total + planar_area(gc.parts[i])
+            }
+            total
+        }
+    }
+}
+
+/// Planar length per OGC Simple Features (linear length of 1D geometries; 0 for 0D/2D).
+pub fn planar_length(g: Geometry) -> f64 {
+    match g {
+        .Point(_) | .MultiPoint(_) | .Polygon(_) | .MultiPolygon(_) => 0.0
+        .LineString(ls) => seq_length(ls.coords)
+        .LinearRing(lr) => seq_length(lr.coords)
+        .MultiLineString(mls) => {
+            let total: f64 = 0.0
+            for i in 0..mls.parts.len() {
+                total = total + seq_length(mls.parts[i])
+            }
+            total
+        }
+        .GeometryCollection(gc) => {
+            let total: f64 = 0.0
+            for i in 0..gc.parts.len() {
+                total = total + planar_length(gc.parts[i])
+            }
+            total
+        }
+    }
+}
+
+/// Planar perimeter (exterior + hole boundary lengths for polygons; linear length for lines).
+pub fn planar_perimeter(g: Geometry) -> f64 {
+    match g {
+        .Point(_) | .MultiPoint(_) => 0.0
+        .LineString(ls) => seq_length(ls.coords)
+        .LinearRing(lr) => seq_length(lr.coords)
+        .MultiLineString(mls) => {
+            let total: f64 = 0.0
+            for i in 0..mls.parts.len() {
+                total = total + seq_length(mls.parts[i])
+            }
+            total
+        }
+        .Polygon(poly) => polygon_perimeter(poly)
+        .MultiPolygon(mp) => {
+            let total: f64 = 0.0
+            for i in 0..mp.polygons.len() {
+                total = total + polygon_perimeter(mp.polygons[i])
+            }
+            total
+        }
+        .GeometryCollection(gc) => {
+            let total: f64 = 0.0
+            for i in 0..gc.parts.len() {
+                total = total + planar_perimeter(gc.parts[i])
+            }
+            total
+        }
+    }
+}
+
+/// Shifted ring centroid accumulator returning `(signed_area, weighted_cx, weighted_cy)` in shifted space relative to `origin`.
+priv fn ring_centroid_moments(coords: CoordSeq, origin: geo_core.Coord2D) -> (f64, f64, f64) {
+    let n = coords.len()
+    if n < 3 {
+        return (0.0, 0.0, 0.0)
+    }
+    let last = if coords.is_closed() { n - 1 } else { n }
+    let area2: f64 = 0.0
+    let cx6: f64 = 0.0
+    let cy6: f64 = 0.0
+    for i in 0..last {
+        let j = if i + 1 == last { 0 } else { i + 1 }
+        let a = coords.at_2d_fast(i)
+        let b = coords.at_2d_fast(j)
+        let ax = a.x - origin.x
+        let ay = a.y - origin.y
+        let bx = b.x - origin.x
+        let by = b.y - origin.y
+        let cross = ax * by - bx * ay
+        area2 = area2 + cross
+        cx6 = cx6 + (ax + bx) * cross
+        cy6 = cy6 + (ay + by) * cross
+    }
+    (0.5 * area2, cx6 / 6.0, cy6 / 6.0)
+}
+
+priv fn polygon_centroid_moments(poly: Polygon, origin: geo_core.Coord2D) -> (f64, f64, f64) {
+    if poly.is_empty() {
+        return (0.0, 0.0, 0.0)
+    }
+    let (ea, ex, ey) = ring_centroid_moments(poly.exterior.coords, origin)
+    // Normalize exterior contribution to positive area weight.
+    let sign_ext = if ea < 0.0 { -1.0 } else { 1.0 }
+    let total_a = ea * sign_ext
+    let total_x = ex * sign_ext
+    let total_y = ey * sign_ext
+    for i in 0..poly.holes.len() {
+        let (ha, hx, hy) = ring_centroid_moments(poly.holes[i].coords, origin)
+        let sign_h = if ha < 0.0 { -1.0 } else { 1.0 }
+        total_a = total_a - ha * sign_h
+        total_x = total_x - hx * sign_h
+        total_y = total_y - hy * sign_h
+    }
+    (total_a, total_x, total_y)
+}
+
+priv fn line_centroid_moments(coords: CoordSeq) -> (f64, f64, f64) {
+    let n = coords.len()
+    if n < 2 {
+        return (0.0, 0.0, 0.0)
+    }
+    let total_len: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for i in 0..(n - 1) {
+        let a = coords.at_2d_fast(i)
+        let b = coords.at_2d_fast(i + 1)
+        let seg_len = geo_core.Coord2D.planar_distance(a, b)
+        total_len = total_len + seg_len
+        sx = sx + 0.5 * (a.x + b.x) * seg_len
+        sy = sy + 0.5 * (a.y + b.y) * seg_len
+    }
+    (total_len, sx, sy)
+}
+
+priv fn collect_centroid_parts(
+    g: Geometry,
+    target_dim: i8,
+    origin: geo_core.Coord2D,
+    mut w_acc: f64,
+    mut x_acc: f64,
+    mut y_acc: f64,
+) {
+    match g {
+        .Point(p) => {
+            if target_dim == 0 && p.coord is .Some(c) {
+                w_acc = w_acc + 1.0
+                x_acc = x_acc + (c.x - origin.x)
+                y_acc = y_acc + (c.y - origin.y)
+            }
+        }
+        .MultiPoint(mp) => {
+            if target_dim == 0 {
+                for i in 0..mp.coords.len() {
+                    let c = mp.coords.at_2d_fast(i)
+                    w_acc = w_acc + 1.0
+                    x_acc = x_acc + (c.x - origin.x)
+                    y_acc = y_acc + (c.y - origin.y)
+                }
+            }
+        }
+        .LineString(ls) => {
+            if target_dim == 1 {
+                let (l, sx, sy) = line_centroid_moments(ls.coords)
+                w_acc = w_acc + l
+                x_acc = x_acc + (sx - l * origin.x)
+                y_acc = y_acc + (sy - l * origin.y)
+            }
+        }
+        .LinearRing(lr) => {
+            if target_dim == 1 {
+                let (l, sx, sy) = line_centroid_moments(lr.coords)
+                w_acc = w_acc + l
+                x_acc = x_acc + (sx - l * origin.x)
+                y_acc = y_acc + (sy - l * origin.y)
+            }
+        }
+        .MultiLineString(mls) => {
+            if target_dim == 1 {
+                for i in 0..mls.parts.len() {
+                    let (l, sx, sy) = line_centroid_moments(mls.parts[i])
+                    w_acc = w_acc + l
+                    x_acc = x_acc + (sx - l * origin.x)
+                    y_acc = y_acc + (sy - l * origin.y)
+                }
+            }
+        }
+        .Polygon(poly) => {
+            if target_dim == 2 {
+                let (a, sx, sy) = polygon_centroid_moments(poly, origin)
+                w_acc = w_acc + a
+                x_acc = x_acc + sx
+                y_acc = y_acc + sy
+            }
+        }
+        .MultiPolygon(mp) => {
+            if target_dim == 2 {
+                for i in 0..mp.polygons.len() {
+                    let (a, sx, sy) = polygon_centroid_moments(mp.polygons[i], origin)
+                    w_acc = w_acc + a
+                    x_acc = x_acc + sx
+                    y_acc = y_acc + sy
+                }
+            }
+        }
+        .GeometryCollection(gc) => {
+            for i in 0..gc.parts.len() {
+                collect_centroid_parts(gc.parts[i], target_dim, origin, mut w_acc, mut x_acc, mut y_acc)
+            }
+        }
+    }
+}
+
+/// Computes the OGC Simple Features planar centroid (highest topological dimension wins).
+pub fn centroid(g: Geometry) -> Option<geo_core.Coord2D> {
+    let .Some(bb) = g.bbox() else { return .None }
+    let origin = bb.center()
+    let dim = g.topological_dim()
+    if dim < 0 {
+        return .None
+    }
+    let w: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    collect_centroid_parts(g, dim, origin, mut w, mut sx, mut sy)
+    if w.abs() > 1e-30 {
+        .Some(geo_core.Coord2D { x: origin.x + sx / w, y: origin.y + sy / w })
+    } else {
+        // Degenerate zero-area polygon or zero-length line fallback to vertex mean.
+        .Some(origin)
+    }
+}
+
+priv fn collect_points_and_segments(
+    g: Geometry,
+    mut pts: Vec<geo_core.Coord2D>,
+    mut segs: Vec<(geo_core.Coord2D, geo_core.Coord2D)>,
+) {
+    match g {
+        .Point(p) => {
+            if p.coord is .Some(c) { pts.push(c.to_2d()) }
+        }
+        .MultiPoint(mp) => {
+            for i in 0..mp.coords.len() { pts.push(mp.coords.at_2d_fast(i)) }
+        }
+        .LineString(ls) => {
+            let n = ls.coords.len()
+            if n == 1 {
+                pts.push(ls.coords.at_2d_fast(0))
+            } else if n >= 2 {
+                for i in 0..(n - 1) {
+                    segs.push((ls.coords.at_2d_fast(i), ls.coords.at_2d_fast(i + 1)))
+                }
+            }
+        }
+        .LinearRing(lr) => {
+            let n = lr.coords.len()
+            if n >= 2 {
+                for i in 0..(n - 1) {
+                    segs.push((lr.coords.at_2d_fast(i), lr.coords.at_2d_fast(i + 1)))
+                }
+            }
+        }
+        .MultiLineString(mls) => {
+            for p in 0..mls.parts.len() {
+                let s = mls.parts[p]
+                let n = s.len()
+                if n == 1 {
+                    pts.push(s.at_2d_fast(0))
+                } else if n >= 2 {
+                    for i in 0..(n - 1) {
+                        segs.push((s.at_2d_fast(i), s.at_2d_fast(i + 1)))
+                    }
+                }
+            }
+        }
+        .Polygon(poly) => {
+            let en = poly.exterior.coords.len()
+            if en >= 2 {
+                for i in 0..(en - 1) {
+                    segs.push((poly.exterior.coords.at_2d_fast(i), poly.exterior.coords.at_2d_fast(i + 1)))
+                }
+            }
+            for h in 0..poly.holes.len() {
+                let hr = poly.holes[h].coords
+                let hn = hr.len()
+                if hn >= 2 {
+                    for i in 0..(hn - 1) {
+                        segs.push((hr.at_2d_fast(i), hr.at_2d_fast(i + 1)))
+                    }
+                }
+            }
+        }
+        .MultiPolygon(mp) => {
+            for pi in 0..mp.polygons.len() {
+                collect_points_and_segments(.Polygon(mp.polygons[pi].clone()), mut pts, mut segs)
+            }
+        }
+        .GeometryCollection(gc) => {
+            for i in 0..gc.parts.len() {
+                collect_points_and_segments(gc.parts[i], mut pts, mut segs)
+            }
+        }
+    }
+}
+
+/// Minimum planar Euclidean distance between two non-empty geometries (returns 0.0 if intersecting).
+pub fn planar_distance(a: Geometry, b: Geometry) -> f64 fails { geo_core.GeoError } {
+    if a.is_empty() || b.is_empty() {
+        fail .EmptyGeometry
+    }
+    if intersects(a, b) {
+        return 0.0
+    }
+    let pa = Vec.new<geo_core.Coord2D>()
+    let sa = Vec.new<(geo_core.Coord2D, geo_core.Coord2D)>()
+    let pb = Vec.new<geo_core.Coord2D>()
+    let sb = Vec.new<(geo_core.Coord2D, geo_core.Coord2D)>()
+    collect_points_and_segments(a, mut pa, mut sa)
+    collect_points_and_segments(b, mut pb, mut sb)
+
+    let best = std.f64.INFINITY
+    for i in 0..pa.len() {
+        for j in 0..pb.len() {
+            let d = geo_core.Coord2D.planar_distance_sq(pa[i], pb[j])
+            if d < best { best = d }
+        }
+        for j in 0..sb.len() {
+            let d = point_segment_distance_sq(pa[i], sb[j].0, sb[j].1)
+            if d < best { best = d }
+        }
+    }
+    for i in 0..sa.len() {
+        for j in 0..pb.len() {
+            let d = point_segment_distance_sq(pb[j], sa[i].0, sa[i].1)
+            if d < best { best = d }
+        }
+        for j in 0..sb.len() {
+            let d = segment_segment_distance_sq(sa[i].0, sa[i].1, sb[j].0, sb[j].1)
+            if d < best { best = d }
+        }
+    }
+    if best.is_infinite() { 0.0 } else { std.f64.sqrt(best) }
+}

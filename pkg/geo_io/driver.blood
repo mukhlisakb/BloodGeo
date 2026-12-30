@@ -6,11 +6,15 @@ pub enum DriverId {
     InMemory
     AsciiGrid
     GeoTiff
+    GeoJson
+    Wkt
+    Wkb
+    Csv
 }
 
 /// Returns capability descriptors for all currently implemented native drivers.
 pub fn list_drivers() -> Vec<geo_core.DriverDescriptor> {
-    let out = Vec.with_capacity<geo_core.DriverDescriptor>(3)
+    let out = Vec.with_capacity<geo_core.DriverDescriptor>(7)
     out.push(geo_core.DriverDescriptor {
         short_name: "MEM"
         long_name: "In-Memory Raster"
@@ -59,6 +63,70 @@ pub fn list_drivers() -> Vec<geo_core.DriverDescriptor> {
             is_native: true
         }
     })
+    out.push(geo_core.DriverDescriptor {
+        short_name: "GeoJSON"
+        long_name: "RFC 7946 GeoJSON"
+        extensions: ["geojson", "json"]
+        capabilities: geo_core.DriverCapabilities {
+            can_read: true
+            can_write: true
+            random_access: false
+            streaming: true
+            supports_metadata: true
+            supports_crs: true
+            supports_compression: false
+            thread_safe_read: true
+            is_native: true
+        }
+    })
+    out.push(geo_core.DriverDescriptor {
+        short_name: "WKT"
+        long_name: "OGC Well-Known Text"
+        extensions: ["wkt"]
+        capabilities: geo_core.DriverCapabilities {
+            can_read: true
+            can_write: true
+            random_access: false
+            streaming: false
+            supports_metadata: false
+            supports_crs: false
+            supports_compression: false
+            thread_safe_read: true
+            is_native: true
+        }
+    })
+    out.push(geo_core.DriverDescriptor {
+        short_name: "WKB"
+        long_name: "ISO/OGC Well-Known Binary"
+        extensions: ["wkb"]
+        capabilities: geo_core.DriverCapabilities {
+            can_read: true
+            can_write: true
+            random_access: true
+            streaming: false
+            supports_metadata: false
+            supports_crs: false
+            supports_compression: false
+            thread_safe_read: true
+            is_native: true
+        }
+    })
+    out.push(geo_core.DriverDescriptor {
+        short_name: "CSV"
+        long_name: "Spatial Comma-Separated Values (RFC 4180)"
+        extensions: ["csv"]
+        capabilities: geo_core.DriverCapabilities {
+            can_read: true
+            can_write: true
+            random_access: false
+            streaming: true
+            supports_metadata: false
+            supports_crs: false
+            supports_compression: false
+            thread_safe_read: true
+            is_native: true
+        }
+    })
     out
 }
 
@@ -87,6 +155,9 @@ pub fn detect_driver_bytes(magic: [u8]) -> Option<DriverId> {
             return .Some(.AsciiGrid)
         }
     }
+    if !magic.is_empty() && magic[0] == '{' {
+        return .Some(.GeoJson)
+    }
     .None
 }
 
@@ -97,6 +168,14 @@ pub fn detect_driver_path(path: str) -> Option<DriverId> {
         .Some(.GeoTiff)
     } else if lower.ends_with(".asc") || lower.ends_with(".grd") {
         .Some(.AsciiGrid)
+    } else if lower.ends_with(".geojson") || lower.ends_with(".json") {
+        .Some(.GeoJson)
+    } else if lower.ends_with(".wkt") {
+        .Some(.Wkt)
+    } else if lower.ends_with(".wkb") {
+        .Some(.Wkb)
+    } else if lower.ends_with(".csv") {
+        .Some(.Csv)
     } else {
         .None
     }

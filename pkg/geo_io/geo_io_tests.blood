@@ -2,9 +2,12 @@ namespace geo_io
 
 test "Driver registry discovery and magic-byte detection" {
     let all = list_drivers()
-    assert all.len() == 3
+    assert all.len() == 7
     assert find_driver("gtiff") is .Some(_)
     assert find_driver("AAIGrid") is .Some(_)
+    assert find_driver("geojson") is .Some(_)
+    assert find_driver("wkb") is .Some(_)
+    assert find_driver("csv") is .Some(_)
     assert find_driver("nonexistent") is .None
 
     let tiff_le: [u8; 4] = ['I', 'I', 42, 0]

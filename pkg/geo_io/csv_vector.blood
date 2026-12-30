@@ -1,0 +1,157 @@
+namespace geo_io
+
+/// Specifies how spatial geometry columns are decoded from a tabular CSV file.
+@derive(Eq, Show)
+pub enum CsvGeometrySpec {
+    XY { x_col: str, y_col: str }
+    Wkt { col: str }
+}
+
+/// Parses an RFC 4180 CSV byte buffer into a `geo_vector.FeatureCollection` using Blood's `csv` package.
+pub fn parse_csv_features(
+    data: [u8],
+    spec: CsvGeometrySpec,
+    limits: geo_core.ParseLimits,
+) -> geo_vector.FeatureCollection fails { IoError } {
+    let opts = csv.Options.rfc4180()
+    let cursor = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+
+    // Read header row
+    let hdr_opt = try { cursor.next_record(data, opts, mut rec)? } catch { _ => fail .ParseError }
+    if hdr_opt is .None {
+        return geo_vector.FeatureCollection.new(geo_core.Crs.wgs84())
+    }
+    let headers = Vec.with_capacity<str>(rec.len())
+    for i in 0..rec.len() {
+        let h = try { std.text.from_utf8_slice(rec.field(i))? } catch { _ => fail .InvalidUtf8 }
+        headers.push(h.trim().clone())
+    }
+
+    let x_idx: Option<u64> = .None
+    let y_idx: Option<u64> = .None
+    let wkt_idx: Option<u64> = .None
+    match spec {
+        .XY { x_col, y_col } => {
+            for i in 0..headers.len() {
+                if std.text.eq_ignore_ascii_case(headers[i], x_col) { x_idx = .Some(i) }
+                if std.text.eq_ignore_ascii_case(headers[i], y_col) { y_idx = .Some(i) }
+            }
+            if x_idx is .None || y_idx is .None {
+                fail .MalformedHeader
+            }
+        }
+        .Wkt { col } => {
+            for i in 0..headers.len() {
+                if std.text.eq_ignore_ascii_case(headers[i], col) { wkt_idx = .Some(i) }
+            }
+            if wkt_idx is .None {
+                fail .MalformedHeader
+            }
+        }
+    }
+
+    let fc = geo_vector.FeatureCollection.new(geo_core.Crs.wgs84())
+    while true {
+        let row_opt = try { cursor.next_record(data, opts, mut rec)? } catch { _ => fail .ParseError }
+        if row_opt is .None {
+            break
+        }
+        let geom: Option<geo_geometry.Geometry> = match spec {
+            .XY { .. } => {
+                let .Some(xi) = x_idx else { fail .MalformedHeader }
+                let .Some(yi) = y_idx else { fail .MalformedHeader }
+                if xi >= rec.len() || yi >= rec.len() { fail .ParseError }
+                let xs = try { std.text.from_utf8_slice(rec.field(xi))? } catch { _ => fail .InvalidUtf8 }
+                let ys = try { std.text.from_utf8_slice(rec.field(yi))? } catch { _ => fail .InvalidUtf8 }
+                let x = try { std.num.parse_f64(xs.trim())? } catch { _ => fail .ParseError }
+                let y = try { std.num.parse_f64(ys.trim())? } catch { _ => fail .ParseError }
+                let pt = try { geo_geometry.Geometry.point(x, y)? } catch { e => fail .Geo(e) }
+                .Some(move pt)
+            }
+            .Wkt { .. } => {
+                let .Some(wi) = wkt_idx else { fail .MalformedHeader }
+                if wi >= rec.len() { fail .ParseError }
+                let ws = try { std.text.from_utf8_slice(rec.field(wi))? } catch { _ => fail .InvalidUtf8 }
+                let trimmed = ws.trim()
+                if trimmed.is_empty() {
+                    .None
+                } else {
+                    .Some(from_wkt(trimmed, limits)?)
+                }
+            }
+        }
+        let feat = geo_vector.Feature.new(move geom)
+        let n_cols = std.num.min(rec.len(), headers.len())
+        for i in 0..n_cols {
+            let skip = (x_idx == .Some(i)) || (y_idx == .Some(i)) || (wkt_idx == .Some(i))
+            if !skip {
+                let val_s = try { std.text.from_utf8_slice(rec.field(i))? } catch { _ => fail .InvalidUtf8 }
+                feat.set_prop(headers[i].clone(), .Str(move val_s))
+            }
+        }
+        fc.push(move feat)
+    }
+    fc
+}
+
+priv fn push_csv_field(mut out: std.bytes.Bytes, field: str, opts: csv.Options) {
+    if csv.needs_quotes(field, opts) {
+        out.push_byte('"')
+        let b: [u8] = field
+        for i in 0..b.len() {
+            if b[i] == '"' {
+                out.push_str("\"\"")
+            } else {
+                out.push_byte(b[i])
+            }
+        }
+        out.push_byte('"')
+    } else {
+        out.push_str(field)
+    }
+}
+
+/// Encodes a `geo_vector.FeatureCollection` as RFC 4180 CSV with a `wkt` geometry column plus property columns.
+pub fn encode_csv_wkt(fc: geo_vector.FeatureCollection, prop_cols: [str]) -> str {
+    let opts = csv.Options.rfc4180()
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("wkt")
+    for c in 0..prop_cols.len() {
+        out.push_byte(',')
+        push_csv_field(mut out, prop_cols[c], opts)
+    }
+    out.push_byte('\n')
+    for i in 0..fc.features.len() {
+        let f = fc.features[i]
+        let wkt_str = if f.geometry is .Some(g) { to_wkt(g) } else { "" }
+        push_csv_field(mut out, wkt_str, opts)
+        for c in 0..prop_cols.len() {
+            out.push_byte(',')
+            let cell = if f.get_prop_cloned(prop_cols[c]) is .Some(v) {
+                match v {
+                    .Null => ""
+                    .Bool(b) => if b { "true" } else { "false" }
+                    .Int(n) => "$n"
+                    .Float(x) => "$x"
+                    .Str(s) => s
+                }
+            } else {
+                ""
+            }
+            push_csv_field(mut out, cell, opts)
+        }
+        out.push_byte('\n')
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+pub fn read_csv_features(path: str, spec: CsvGeometrySpec, limits: geo_core.ParseLimits) -> geo_vector.FeatureCollection needs { std.sys.Fs } fails { IoError } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, limits.max_in_memory_bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail .System(kind)
+    }
+    parse_csv_features(raw.view_of(), spec, limits)?
+}
