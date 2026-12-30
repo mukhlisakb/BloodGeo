@@ -1,6 +1,6 @@
 Package {
     name: "geo_numeric"
-    version: "0.1.0"
+    version: "0.1.11"
     caps: []
     deps: [
         Dep { name: "geo_core" }

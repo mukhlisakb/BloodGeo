@@ -136,3 +136,114 @@ pub fn bench_resample_bilinear_256(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+test "Phase 2b: all 7 resampling kernels (Bicubic, CubicSpline, Lanczos, Average, Mode)" {
+    let w: u64 = 8
+    let h: u64 = 8
+    let vals = Vec.with_capacity<f32>(w * h)
+    for r in 0..h {
+        for c in 0..w {
+            // Smooth linear ramp 10 + 2*c + 3*r
+            vals.push((10.0 + 2.0 * c.to_f64() + 3.0 * r.to_f64()).to_f32())
+        }
+    }
+    let gt = geo_core.AffineTransform.north_up(0.0, 80.0, 10.0, 10.0)?
+    let b = RasterBand.from_f32(1, w, h, move vals, .Float(-9999.0))?
+    let dst_gt = geo_core.AffineTransform.north_up(0.0, 80.0, 20.0, 20.0)?
+
+    let r_bic = resample_band(b, gt, 4, 4, dst_gt, .Bicubic, .Float(-9999.0))?
+    let r_spl = resample_band(b, gt, 4, 4, dst_gt, .CubicSpline, .Float(-9999.0))?
+    let r_lan = resample_band(b, gt, 4, 4, dst_gt, .Lanczos, .Float(-9999.0))?
+    let r_avg = resample_band(b, gt, 4, 4, dst_gt, .Average, .Float(-9999.0))?
+    // At output pixel (1,1) center = source (3.0, 3.0) -> exact ramp value at (2.5, 2.5) = 10 + 5 + 7.5 = 22.5
+    assert (r_bic.get_f64(1, 1)? - 22.5).abs() < 0.05
+    assert (r_spl.get_f64(1, 1)? - 22.5).abs() < 0.05
+    assert (r_lan.get_f64(1, 1)? - 22.5).abs() < 0.1
+    assert (r_avg.get_f64(1, 1)? - 22.5).abs() < 1e-5
+
+    // Mode test on 4x4 categorical grid where top-left 2x2 has three 7s and one 2
+    let cat: Vec<f32> = [
+        7.0f32, 7.0f32, 3.0f32, 3.0f32,
+        7.0f32, 2.0f32, 3.0f32, 1.0f32,
+        4.0f32, 4.0f32, 5.0f32, 5.0f32,
+        4.0f32, 9.0f32, 5.0f32, 5.0f32,
+    ]
+    let b_cat = RasterBand.from_f32(1, 4, 4, move cat, .Float(-9999.0))?
+    let gt4 = geo_core.AffineTransform.north_up(0.0, 40.0, 10.0, 10.0)?
+    let dst4 = geo_core.AffineTransform.north_up(0.0, 40.0, 20.0, 20.0)?
+    let r_mode = resample_band(b_cat, gt4, 2, 2, dst4, .Mode, .Float(-9999.0))?
+    assert r_mode.get_f64(0, 0)? == 7.0
+    assert r_mode.get_f64(0, 1)? == 3.0
+    assert r_mode.get_f64(1, 0)? == 4.0
+    assert r_mode.get_f64(1, 1)? == 5.0
+}
+
+test "Phase 2b: CRS warp_raster_auto, mosaic_rasters, overviews, connected components, sieve & morphology" {
+    // 1. Warp 8x8 WGS84 raster near Jakarta -> EPSG:3857
+    let vals = Vec.filled<f32>(64, 42.0f32)
+    let gt_wgs = geo_core.AffineTransform.north_up(106.0, -6.0, 0.1, 0.1)?
+    let r_wgs = Raster.single_band(gt_wgs, geo_core.Crs.wgs84(), RasterBand.from_f32(1, 8, 8, move vals, .Float(-9999.0))?)?
+    let warped = warp_raster_auto(r_wgs, geo_core.Crs.web_mercator(), 10000.0, 10000.0, .Bilinear)?
+    assert warped.crs.epsg_code() == .Some(3857)
+    assert warped.width >= 8 && warped.height >= 8
+    // Center pixel must sample 42.0
+    assert (warped.bands[0].get_f64(warped.height / 2, warped.width / 2)? - 42.0).abs() < 1e-4
+
+    // 2. Mosaic two overlapping rasters with Mean rule
+    let g1 = geo_core.AffineTransform.north_up(0.0, 40.0, 10.0, 10.0)?
+    let g2 = geo_core.AffineTransform.north_up(20.0, 40.0, 10.0, 10.0)?
+    let r1 = Raster.single_band(g1, geo_core.Crs.web_mercator(), RasterBand.from_f32(1, 4, 4, Vec.filled<f32>(16, 10.0f32), .Float(-9999.0))?)?
+    let r2 = Raster.single_band(g2, geo_core.Crs.web_mercator(), RasterBand.from_f32(1, 4, 4, Vec.filled<f32>(16, 20.0f32), .Float(-9999.0))?)?
+    let mos = mosaic_rasters([r1, r2], .Mean)?
+    assert mos.width == 6 && mos.height == 4
+    assert (mos.bands[0].get_f64(0, 0)? - 10.0).abs() < 1e-5
+    assert (mos.bands[0].get_f64(0, 2)? - 15.0).abs() < 1e-5
+    assert (mos.bands[0].get_f64(0, 5)? - 20.0).abs() < 1e-5
+
+    // 3. Overview pyramid [2, 4]
+    let ovs = build_overviews(mos, [2u32, 4u32], .Average)?
+    assert ovs.len() == 2 && ovs[0].width == 3 && ovs[1].width == 2
+
+    // 4. Connected components & sieve (single noisy pixel 9 surrounded by 1s)
+    let noisy: Vec<f32> = [
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 9.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+    ]
+    let b_noisy = RasterBand.from_f32(1, 4, 4, move noisy, .Float(-9999.0))?
+    let cc = connected_components(b_noisy, .Four)?
+    assert cc.num_components == 2
+    let sieved = sieve_band(b_noisy, 3, .Four)?
+    assert sieved.get_f64(1, 1)? == 1.0
+
+    // 5. Morphology erode & dilate
+    let eroded = morph_erode_3x3(b_noisy)?
+    let dilated = morph_dilate_3x3(b_noisy)?
+    assert eroded.get_f64(1, 1)? == 1.0
+    assert dilated.get_f64(0, 0)? == 9.0
+}
+
+test "Phase 5b: rasterize_polygons, zonal_stats, and polygonize_band roundtrip" {
+    let gt = geo_core.AffineTransform.north_up(0.0, 100.0, 10.0, 10.0)?
+    // Burn a 40x40 square covering cols 2..6, rows 2..6 (world [20,40]..[60,80]) -> 16 pixels of value 7
+    let poly = geo_geometry.Polygon.new(geo_geometry.LinearRing.from_2d_auto_close([
+        geo_core.Coord2D { x: 20.0, y: 40.0 },
+        geo_core.Coord2D { x: 60.0, y: 40.0 },
+        geo_core.Coord2D { x: 60.0, y: 80.0 },
+        geo_core.Coord2D { x: 20.0, y: 80.0 },
+    ])?, [])
+    let burned = rasterize_polygons([poly.clone()], [7.0], 10, 10, gt, .Float(-9999.0))?
+
+    // Zonal stats over that exact polygon must find 16 valid pixels with mean == 7.0 and sum == 112.0
+    let zs = zonal_stats(burned, gt, [poly])?
+    assert zs.len() == 1 && zs[0].count == 16
+    assert (zs[0].mean - 7.0).abs() < 1e-6 && (zs[0].sum - 112.0).abs() < 1e-5
+
+    // Polygonize burned band back to vector polygon -> 1 polygon of value 7 and area 40*40 = 1600
+    let polys = polygonize_band(burned, gt, .Four)?
+    assert polys.len() == 1
+    assert (polys[0].0 - 7.0).abs() < 1e-6
+    let area = geo_geometry.planar_area(.Polygon(polys[0].1.clone()))
+    assert (area - 1600.0).abs() < 1e-6
+}

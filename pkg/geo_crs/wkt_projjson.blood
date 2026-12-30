@@ -1,0 +1,216 @@
+namespace geo_crs
+
+// ============================================================================
+// Phase 4b: Native WKT1 / WKT2 (ISO 19162) and PROJJSON CRS Parsers
+// Pure Blood (`caps: []`), bounded, zero external dependencies.
+// ============================================================================
+
+priv fn find_quoted_after(s: str, start: u64) -> Option<(str, u64)> {
+    let b: [u8] = s
+    let n = b.len()
+    let i = start
+    while i < n && b[i] != '"' { i += 1 }
+    if i >= n { return .None }
+    let q0 = i + 1
+    let j = q0
+    while j < n && b[j] != '"' { j += 1 }
+    if j >= n { return .None }
+    .Some((s[q0..j].clone(), j + 1))
+}
+
+priv fn extract_last_epsg_from_wkt(wkt: str) -> Option<u32> {
+    let upper = std.text.ascii_upper_str(wkt)
+    let b: [u8] = upper
+    let n = b.len()
+    let best: Option<u32> = .None
+    let pos: u64 = 0
+    while pos + 8 < n {
+        // Match either `ID["EPSG",` (WKT2) or `AUTHORITY["EPSG",` (WKT1)
+        let is_id = upper[pos..n].starts_with("ID[\"EPSG\"")
+        let is_auth = upper[pos..n].starts_with("AUTHORITY[\"EPSG\"")
+        if is_id || is_auth {
+            let scan = pos + (if is_id { 9u64 } else { 16u64 })
+            while scan < n && (b[scan] == ' ' || b[scan] == ',' || b[scan] == '"') {
+                scan += 1
+            }
+            let d0 = scan
+            while scan < n && b[scan] >= '0' && b[scan] <= '9' {
+                scan += 1
+            }
+            if scan > d0 {
+                if (try std.num.parse_u64(upper[d0..scan])).ok() is .Some(v) {
+                    if v <= std.u32.MAX.to_u64() {
+                        best = .Some(v.to_u32())
+                    }
+                }
+            }
+            pos = scan
+        } else {
+            pos += 1
+        }
+    }
+    best
+}
+
+/// Parses a WKT1 (`GEOGCS`/`PROJCS`) or WKT2 (`GEOGCRS`/`PROJCRS`, ISO 19162) CRS definition.
+/// Resolves recognized EPSG codes directly into full native `geo_core.Crs` definitions while preserving original WKT.
+pub fn parse_crs_wkt(wkt: str) -> geo_core.Crs fails { CrsError } {
+    let trimmed = wkt.trim()
+    if trimmed.is_empty() || trimmed.len() > 65536 {
+        fail .UnsupportedProjection
+    }
+    let upper = std.text.ascii_upper_str(trimmed)
+    let kind: geo_core.CrsKind = if upper.starts_with("PROJCRS[") || upper.starts_with("PROJCS[") {
+        .Projected
+    } else if upper.starts_with("GEOGCRS[") || upper.starts_with("GEOGCS[") {
+        .Geographic2D
+    } else if upper.starts_with("VERTCRS[") || upper.starts_with("VERT_CS[") {
+        .Vertical
+    } else if upper.starts_with("COMPOUNDCRS[") || upper.starts_with("COMPD_CS[") {
+        .Compound
+    } else {
+        fail .UnsupportedProjection
+    }
+
+    let name = if find_quoted_after(trimmed, 0) is .Some((nm, _)) { nm } else { "Unnamed WKT CRS" }
+    let epsg_opt = extract_last_epsg_from_wkt(trimmed)
+
+    // Detect axis order from WKT AXIS[...] clauses if present
+    let axis_order: geo_core.AxisOrder = if upper.contains("AXIS[\"LATITUDE\",NORTH") || upper.contains("AXIS[\"GEODETIC LATITUDE\",NORTH") || upper.contains("AXIS[\"NORTHING\",NORTH") {
+        .NorthEast
+    } else {
+        .EastNorth
+    }
+
+    if epsg_opt is .Some(code) {
+        if (try crs_from_epsg(code)).ok() is .Some(known) {
+            return geo_core.Crs {
+                axis_order
+                wkt: .Some(trimmed.clone())
+                ..known
+            }
+        }
+    }
+
+    let unit: geo_core.CoordUnit = match kind {
+        .Geographic2D | .Geographic3D => .Angular(.Degree)
+        .Projected => {
+            if upper.contains("LENGTHUNIT[\"FOOT\"") || upper.contains("UNIT[\"FOOT\"") {
+                .Linear(.Foot)
+            } else {
+                .Linear(.Meter)
+            }
+        }
+        _ => .Unknown
+    }
+    let authority: Option<geo_core.AuthorityCode> = if epsg_opt is .Some(c) {
+        .Some(geo_core.AuthorityCode.epsg(c))
+    } else {
+        .None
+    }
+
+    geo_core.Crs {
+        authority
+        name
+        kind
+        axis_order
+        unit
+        ellipsoid: .Some(geo_core.ELLIPSOID_WGS84)
+        wkt: .Some(trimmed.clone())
+    }
+}
+
+/// Parses a PROJJSON (`GeographicCRS` / `ProjectedCRS`) document using `std.json.Cursor`.
+pub fn parse_crs_projjson(json_str: str) -> geo_core.Crs fails { CrsError } {
+    if json_str.is_empty() || json_str.len() > 65536 {
+        fail .UnsupportedProjection
+    }
+    let c = std.json.Cursor.new(json_str)
+    let typ = try { c.field("type")?.as_str()? } catch { _ => fail .UnsupportedProjection }
+    let kind: geo_core.CrsKind = match typ {
+        "GeographicCRS" => .Geographic2D
+        "ProjectedCRS" => .Projected
+        "VerticalCRS" => .Vertical
+        "CompoundCRS" => .Compound
+        _ => fail .UnsupportedProjection
+    }
+    let name = match (try c.field("name")) {
+        .Ok(nc) => match (try nc.as_str()) {
+            .Ok(s) => s.clone()
+            .Err(_) => "Unnamed PROJJSON CRS"
+        }
+        .Err(_) => "Unnamed PROJJSON CRS"
+    }
+
+    // Optional `id: {"authority": "EPSG", "code": 4326}`
+    let epsg_opt: Option<u32> = match (try c.field("id")) {
+        .Ok(idc) => {
+            let auth_ok = match (try idc.field("authority")) {
+                .Ok(ac) => match (try ac.as_str()) {
+                    .Ok(a) => std.text.eq_ignore_ascii_case(a, "EPSG")
+                    .Err(_) => false
+                }
+                .Err(_) => false
+            }
+            if auth_ok {
+                match (try idc.field("code")) {
+                    .Ok(cc) => match (try cc.as_u64()) {
+                        .Ok(v) if v <= std.u32.MAX.to_u64() => .Some(v.to_u32())
+                        _ => .None
+                    }
+                    .Err(_) => .None
+                }
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+
+    // Inspect first axis direction if `coordinate_system.axis[0].direction == "north"`
+    let axis_order: geo_core.AxisOrder = match (try c.field("coordinate_system")) {
+        .Ok(csc) => match (try csc.field("axis")) {
+            .Ok(ax_arr) => {
+                let arr = ax_arr
+                match (try arr.next_elem()) {
+                    .Ok(.Some(first_ax)) => match (try first_ax.field("direction")) {
+                        .Ok(dc) => match (try dc.as_str()) {
+                            .Ok(d) if std.text.eq_ignore_ascii_case(d, "north") => .NorthEast
+                            _ => .EastNorth
+                        }
+                        .Err(_) => .EastNorth
+                    }
+                    _ => .EastNorth
+                }
+            }
+            .Err(_) => .EastNorth
+        }
+        .Err(_) => .EastNorth
+    }
+
+    if epsg_opt is .Some(code) {
+        if (try crs_from_epsg(code)).ok() is .Some(known) {
+            return geo_core.Crs { axis_order, ..known }
+        }
+    }
+
+    let unit: geo_core.CoordUnit = match kind {
+        .Geographic2D | .Geographic3D => .Angular(.Degree)
+        .Projected => .Linear(.Meter)
+        _ => .Unknown
+    }
+    let authority: Option<geo_core.AuthorityCode> = if epsg_opt is .Some(code) {
+        .Some(geo_core.AuthorityCode.epsg(code))
+    } else {
+        .None
+    }
+    geo_core.Crs {
+        authority
+        name
+        kind
+        axis_order
+        unit
+        ellipsoid: .Some(geo_core.ELLIPSOID_WGS84)
+        wkt: .None
+    }
+}

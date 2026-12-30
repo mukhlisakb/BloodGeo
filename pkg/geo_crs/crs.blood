@@ -43,6 +43,61 @@ pub fn crs_from_epsg(code: u32) -> geo_core.Crs fails { CrsError } {
             wkt: .None
         }
     }
+    if code == 3031 {
+        return geo_core.Crs {
+            authority: .Some(geo_core.AuthorityCode.epsg(3031))
+            name: "WGS 84 / Antarctic Polar Stereographic"
+            kind: .Projected
+            axis_order: .EastNorth
+            unit: .Linear(.Meter)
+            ellipsoid: .Some(geo_core.ELLIPSOID_WGS84)
+            wkt: .None
+        }
+    }
+    if code == 3413 {
+        return geo_core.Crs {
+            authority: .Some(geo_core.AuthorityCode.epsg(3413))
+            name: "WGS 84 / NSIDC Sea Ice Polar Stereographic North"
+            kind: .Projected
+            axis_order: .EastNorth
+            unit: .Linear(.Meter)
+            ellipsoid: .Some(geo_core.ELLIPSOID_WGS84)
+            wkt: .None
+        }
+    }
+    if code == 3035 {
+        return geo_core.Crs {
+            authority: .Some(geo_core.AuthorityCode.epsg(3035))
+            name: "ETRS89-extended / LAEA Europe"
+            kind: .Projected
+            axis_order: .EastNorth
+            unit: .Linear(.Meter)
+            ellipsoid: .Some(geo_core.ELLIPSOID_GRS80)
+            wkt: .None
+        }
+    }
+    if code == 5070 {
+        return geo_core.Crs {
+            authority: .Some(geo_core.AuthorityCode.epsg(5070))
+            name: "NAD83 / Conus Albers"
+            kind: .Projected
+            axis_order: .EastNorth
+            unit: .Linear(.Meter)
+            ellipsoid: .Some(geo_core.ELLIPSOID_GRS80)
+            wkt: .None
+        }
+    }
+    if code == 4087 {
+        return geo_core.Crs {
+            authority: .Some(geo_core.AuthorityCode.epsg(4087))
+            name: "WGS 84 / World Equidistant Cylindrical"
+            kind: .Projected
+            axis_order: .EastNorth
+            unit: .Linear(.Meter)
+            ellipsoid: .Some(geo_core.ELLIPSOID_WGS84)
+            wkt: .None
+        }
+    }
     fail .UnknownEpsg
 }
 

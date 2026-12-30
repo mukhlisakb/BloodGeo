@@ -1,6 +1,6 @@
 Package {
     name: "geo_core"
-    version: "0.1.0"
+    version: "0.1.11"
     caps: []
     test_deps: [
         Dep { name: "verify", source: .Blood }

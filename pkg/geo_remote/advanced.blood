@@ -1,0 +1,332 @@
+namespace geo_remote
+
+// ============================================================================
+// Phase 6b: Complete 14 Spectral Indices, Radiometric Scaling, Cloud/Shadow
+// QA Masking (Sentinel-2 SCL & Landsat C2 QA_PIXEL), Temporal Compositing,
+// Change Vector Analysis (CVA), Spectral Angle Mapper (SAM), Z-Score Anomaly
+// Detection & MMU Change Polygon Extraction.
+// ============================================================================
+
+/// Modified Soil Adjusted Vegetation Index 2 (Qi et al., 1994):
+///   `MSAVI2 = (2*NIR + 1 - sqrt((2*NIR + 1)^2 - 8*(NIR - Red))) / 2`
+pub fn msavi2(nir: geo_raster.RasterBand, red: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    if nir.width != red.width || nir.height != red.height { fail .GridMismatch }
+    let n = nir.pixel_count()
+    let fill = index_nodata_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !nir.is_valid_at(i)? || !red.is_valid_at(i)? {
+            mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let nr = nir.data.get_f64(i)?
+            let rd = red.data.get_f64(i)?
+            let b = 2.0 * nr + 1.0
+            let disc = b * b - 8.0 * (nr - rd)
+            if disc < 0.0 {
+                mask.set_valid(i, false)?
+                out.push(fill)
+            } else {
+                out.push((0.5 * (b - std.f64.sqrt(disc))).to_f32())
+            }
+        }
+    }
+    let band = geo_raster.RasterBand.from_f32(1, nir.width, nir.height, move out, out_nodata)?
+    geo_raster.RasterBand { mask: .Some(mask), ..band }
+}
+
+/// Green Normalized Difference Vegetation Index: `(NIR - Green) / (NIR + Green)`.
+pub fn gndvi(nir: geo_raster.RasterBand, green: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    geo_raster.normalized_diff_bands(nir, green, out_nodata, DEFAULT_INDEX_EPS)?
+}
+
+/// Normalized Difference Moisture Index: `(NIR - SWIR1) / (NIR + SWIR1)`.
+pub fn ndmi(nir: geo_raster.RasterBand, swir1: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    geo_raster.normalized_diff_bands(nir, swir1, out_nodata, DEFAULT_INDEX_EPS)?
+}
+
+/// Normalized Burn Ratio 2: `(SWIR1 - SWIR2) / (SWIR1 + SWIR2)`.
+pub fn nbr2(swir1: geo_raster.RasterBand, swir2: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    geo_raster.normalized_diff_bands(swir1, swir2, out_nodata, DEFAULT_INDEX_EPS)?
+}
+
+/// Normalized Difference Snow Index: `(Green - SWIR1) / (Green + SWIR1)`.
+pub fn ndsi(green: geo_raster.RasterBand, swir1: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    geo_raster.normalized_diff_bands(green, swir1, out_nodata, DEFAULT_INDEX_EPS)?
+}
+
+/// Normalized Difference Red-Edge Index (Sentinel-2 B8A & B5): `(NIR - RedEdge) / (NIR + RedEdge)`.
+pub fn ndre(nir: geo_raster.RasterBand, red_edge: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    geo_raster.normalized_diff_bands(nir, red_edge, out_nodata, DEFAULT_INDEX_EPS)?
+}
+
+/// Applies radiometric reflectance scaling `v * gain + offset` with optional `[0, 1]` clamping.
+pub fn scale_reflectance(
+    band: geo_raster.RasterBand,
+    gain: f64,
+    offset: f64,
+    clamp_unit: bool,
+    out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA,
+) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    if !gain.is_finite() || !offset.is_finite() { fail .InvalidArgument }
+    let n = band.pixel_count()
+    let fill = index_nodata_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !band.is_valid_at(i)? {
+            mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let v = band.data.get_f64(i)? * gain + offset
+            let final_v = if clamp_unit { std.f64.clamp(v, 0.0, 1.0) } else { v }
+            out.push(final_v.to_f32())
+        }
+    }
+    let res = geo_raster.RasterBand.from_f32(band.index, band.width, band.height, move out, out_nodata)?
+    geo_raster.RasterBand { mask: .Some(mask), ..res }
+}
+
+/// Decodes Sentinel-2 L2A Scene Classification Layer (SCL) into a clear-observation `ValidityMask`.
+/// Masks out: 0 (NoData), 1 (Saturated/Defective), 3 (Cloud Shadows), 8 (Cloud Med), 9 (Cloud High), 10 (Thin Cirrus).
+pub fn sentinel2_scl_cloud_mask(scl_band: geo_raster.RasterBand) -> geo_core.ValidityMask fails { geo_core.GeoError } {
+    let n = scl_band.pixel_count()
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !scl_band.is_valid_at(i)? {
+            mask.set_valid(i, false)?
+        } else {
+            let cls = std.f64.round(scl_band.data.get_f64(i)?).to_i64()
+            if cls == 0 || cls == 1 || cls == 3 || cls == 8 || cls == 9 || cls == 10 {
+                mask.set_valid(i, false)?
+            }
+        }
+    }
+    mask
+}
+
+/// Decodes Landsat Collection 2 `QA_PIXEL` bitmask into a clear-observation `ValidityMask`.
+/// Masks out bits 0 (Fill), 1 (Dilated Cloud), 2 (Cirrus), 3 (Cloud), 4 (Cloud Shadow).
+pub fn landsat_qa_cloud_mask(qa_band: geo_raster.RasterBand) -> geo_core.ValidityMask fails { geo_core.GeoError } {
+    let n = qa_band.pixel_count()
+    let mask = geo_core.ValidityMask.all_valid(n)
+    let bad_bits: u64 = 0b11111 // bits 0..=4
+    for i in 0..n {
+        if !qa_band.is_valid_at(i)? {
+            mask.set_valid(i, false)?
+        } else {
+            let bits = std.f64.round(qa_band.data.get_f64(i)?).to_u64()
+            if (bits & bad_bits) != 0 {
+                mask.set_valid(i, false)?
+            }
+        }
+    }
+    mask
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompositeMode {
+    Median
+    Mean
+    Max
+    Min
+}
+
+/// Builds a cloud-free temporal composite across aligned single-band observations.
+pub fn temporal_composite(
+    bands: [geo_raster.RasterBand],
+    mode: CompositeMode,
+    out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA,
+) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    if bands.is_empty() { fail .InvalidArgument }
+    let w = bands[0].width
+    let h = bands[0].height
+    for k in 1..bands.len() {
+        if bands[k].width != w || bands[k].height != h { fail .GridMismatch }
+    }
+    let n = bands[0].pixel_count()
+    let fill = index_nodata_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    let buf = Vec.with_capacity<f64>(bands.len())
+
+    for i in 0..n {
+        buf.clear()
+        for k in 0..bands.len() {
+            if bands[k].is_valid_at(i)? {
+                buf.push(bands[k].data.get_f64(i)?)
+            }
+        }
+        if buf.is_empty() {
+            mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let v: f64 = match mode {
+                .Mean => {
+                    let s = 0.0
+                    for j in 0..buf.len() { s += buf[j] }
+                    s / buf.len().to_f64()
+                }
+                .Max => {
+                    let best = buf[0]
+                    for j in 1..buf.len() { if buf[j] > best { best = buf[j] } }
+                    best
+                }
+                .Min => {
+                    let best = buf[0]
+                    for j in 1..buf.len() { if buf[j] < best { best = buf[j] } }
+                    best
+                }
+                .Median => {
+                    buf.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                    let m = buf.len()
+                    if m % 2 == 1 { buf[m / 2] } else { 0.5 * (buf[m / 2 - 1] + buf[m / 2]) }
+                }
+            }
+            out.push(v.to_f32())
+        }
+    }
+    let res = geo_raster.RasterBand.from_f32(1, w, h, move out, out_nodata)?
+    geo_raster.RasterBand { mask: .Some(mask), ..res }
+}
+
+/// Output of Change Vector Analysis (CVA): Euclidean magnitude and 2-band direction angle (radians).
+pub struct CvaResult {
+    pub magnitude: geo_raster.Raster
+    pub angle_rad: geo_raster.Raster
+}
+
+/// Change Vector Analysis across multiband aligned rasters (`||after - before||_2` and `atan2(db1, db0)`).
+pub fn change_vector_analysis(before: geo_raster.Raster, after: geo_raster.Raster) -> CvaResult fails { geo_core.GeoError } {
+    if !geo_core.Crs.is_compatible(before.crs, after.crs) { fail .CrsMismatch }
+    if !geo_raster.Raster.grid_matches(before, after) || before.bands.len() != after.bands.len() || before.bands.is_empty() {
+        fail .GridMismatch
+    }
+    let nb = before.bands.len()
+    let n = before.width * before.height
+    let fill = index_nodata_f32(DEFAULT_INDEX_NODATA)
+    let mags = Vec.with_capacity<f32>(n)
+    let angs = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+
+    for i in 0..n {
+        let all_ok = for b in 0..nb {
+            if !before.bands[b].is_valid_at(i)? || !after.bands[b].is_valid_at(i)? {
+                break false
+            }
+        } else {
+            true
+        }
+        if !all_ok {
+            mask.set_valid(i, false)?
+            mags.push(fill)
+            angs.push(fill)
+        } else {
+            let sum_sq: f64 = 0.0
+            let d0: f64 = 0.0
+            let d1: f64 = 0.0
+            for b in 0..nb {
+                let d = after.bands[b].data.get_f64(i)? - before.bands[b].data.get_f64(i)?
+                sum_sq += d * d
+                if b == 0 { d0 = d }
+                if b == 1 { d1 = d }
+            }
+            mags.push(std.f64.sqrt(sum_sq).to_f32())
+            let ang = if nb >= 2 { std.f64.atan2(d1, d0) } else if d0 >= 0.0 { 0.0 } else { std.f64.PI }
+            angs.push(ang.to_f32())
+        }
+    }
+    let mb = geo_raster.RasterBand.from_f32(1, before.width, before.height, move mags, DEFAULT_INDEX_NODATA)?
+    let ab = geo_raster.RasterBand.from_f32(1, before.width, before.height, move angs, DEFAULT_INDEX_NODATA)?
+    let magnitude = geo_raster.Raster.single_band(before.transform, before.crs.clone(), geo_raster.RasterBand { mask: .Some(mask.clone()), ..mb })?
+    let angle_rad = geo_raster.Raster.single_band(before.transform, before.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..ab })?
+    CvaResult { magnitude, angle_rad }
+}
+
+/// Spectral Angle Mapper (SAM): per-pixel angle in radians `[0, PI]` between two multiband spectra.
+pub fn spectral_angle_mapper(a: geo_raster.Raster, b: geo_raster.Raster) -> geo_raster.Raster fails { geo_core.GeoError } {
+    if !geo_core.Crs.is_compatible(a.crs, b.crs) { fail .CrsMismatch }
+    if !geo_raster.Raster.grid_matches(a, b) || a.bands.len() != b.bands.len() || a.bands.is_empty() {
+        fail .GridMismatch
+    }
+    let nb = a.bands.len()
+    let n = a.width * a.height
+    let fill = index_nodata_f32(DEFAULT_INDEX_NODATA)
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+
+    for i in 0..n {
+        let all_ok = for k in 0..nb {
+            if !a.bands[k].is_valid_at(i)? || !b.bands[k].is_valid_at(i)? {
+                break false
+            }
+        } else {
+            true
+        }
+        if !all_ok {
+            mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let dot: f64 = 0.0
+            let na: f64 = 0.0
+            let nb2: f64 = 0.0
+            for k in 0..nb {
+                let va = a.bands[k].data.get_f64(i)?
+                let vb = b.bands[k].data.get_f64(i)?
+                dot += va * vb
+                na += va * va
+                nb2 += vb * vb
+            }
+            let denom = std.f64.sqrt(na * nb2)
+            if denom <= DEFAULT_INDEX_EPS {
+                mask.set_valid(i, false)?
+                out.push(fill)
+            } else {
+                let cos_t = std.f64.clamp(dot / denom, -1.0, 1.0)
+                out.push(std.f64.acos(cos_t).to_f32())
+            }
+        }
+    }
+    let band = geo_raster.RasterBand.from_f32(1, a.width, a.height, move out, DEFAULT_INDEX_NODATA)?
+    geo_raster.Raster.single_band(a.transform, a.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..band })?
+}
+
+/// Computes pixel-wise statistical Z-scores `(x - mean) / std_pop` over a raster band.
+pub fn zscore_anomaly(band: geo_raster.RasterBand, out_nodata: geo_core.NoData = DEFAULT_INDEX_NODATA) -> geo_raster.RasterBand fails { geo_core.GeoError } {
+    let .Some(st) = geo_raster.band_stats(band)? else { fail .EmptyGeometry }
+    if st.std_pop <= 1e-12 { fail .DivisionByZero }
+    let n = band.pixel_count()
+    let fill = index_nodata_f32(out_nodata)
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !band.is_valid_at(i)? {
+            mask.set_valid(i, false)?
+            out.push(fill)
+        } else {
+            let z = (band.data.get_f64(i)? - st.mean) / st.std_pop
+            out.push(z.to_f32())
+        }
+    }
+    let res = geo_raster.RasterBand.from_f32(band.index, band.width, band.height, move out, out_nodata)?
+    geo_raster.RasterBand { mask: .Some(mask), ..res }
+}
+
+/// Applies Minimum Mapping Unit (MMU) connected-component sieving to a change-class raster
+/// and extracts vector polygons for non-stable change patches (`CHANGE_DECREASE` & `CHANGE_INCREASE`).
+pub fn extract_change_polygons(
+    classes_raster: geo_raster.Raster,
+    min_pixels: u64,
+) -> Vec<(u8, geo_geometry.Polygon)> fails { geo_core.GeoError } {
+    let sieved = geo_raster.sieve_band(classes_raster.bands[0], min_pixels, .Four)?
+    let raw = geo_raster.polygonize_band(sieved, classes_raster.transform, .Four)?
+    let out = Vec.new<(u8, geo_geometry.Polygon)>()
+    for i in 0..raw.len() {
+        let code = std.f64.round(raw[i].0).to_u8()
+        if code == CHANGE_DECREASE || code == CHANGE_INCREASE {
+            out.push((code, raw[i].1.clone()))
+        }
+    }
+    out
+}

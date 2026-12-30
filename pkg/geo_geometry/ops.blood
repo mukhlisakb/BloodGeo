@@ -1,0 +1,602 @@
+namespace geo_geometry
+
+// ============================================================================
+// Phase 3b: Geometry Operations
+// Ramer-Douglas-Peucker simplification, Buffer, Sutherland-Hodgman bbox clip,
+// Planar Arrangement Boolean Polygon Overlays (intersection, union, difference,
+// sym_difference), and Polygon Repair.
+// ============================================================================
+
+priv fn point_to_line_dist_sq(p: geo_core.Coord2D, a: geo_core.Coord2D, b: geo_core.Coord2D) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 <= 1e-30 {
+        let ex = p.x - a.x
+        let ey = p.y - a.y
+        return ex * ex + ey * ey
+    }
+    let t = std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / len2, 0.0, 1.0)
+    let px = a.x + t * dx
+    let py = a.y + t * dy
+    let ex = p.x - px
+    let ey = p.y - py
+    ex * ex + ey * ey
+}
+
+/// Iterative Ramer-Douglas-Peucker simplification on a 2D coordinate sequence.
+priv fn simplify_seq_rdp(seq: CoordSeq, tol: f64) -> CoordSeq fails { geo_core.GeoError } {
+    let n = seq.len()
+    if n <= 2 || tol <= 0.0 {
+        return seq.clone()
+    }
+    let tol2 = tol * tol
+    let keep = Vec.filled<bool>(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+
+    let stack = Vec.with_capacity<(u64, u64)>(64)
+    stack.push((0, n - 1))
+    while (try stack.pop()).ok() is .Some((s, e)) {
+        if e <= s + 1 { continue }
+        let a = seq.at_2d_fast(s)
+        let b = seq.at_2d_fast(e)
+        let max_d2 = -1.0
+        let split_i = s
+        for i in (s + 1)..e {
+            let d2 = point_to_line_dist_sq(seq.at_2d_fast(i), a, b)
+            if d2 > max_d2 {
+                max_d2 = d2
+                split_i = i
+            }
+        }
+        if max_d2 > tol2 {
+            keep[split_i] = true
+            stack.push((s, split_i))
+            stack.push((split_i, e))
+        }
+    }
+
+    let out = CoordSeq.new(seq.dim)
+    for i in 0..n {
+        if keep[i] {
+            out.push_4d(seq.get_4d(i)?)?
+        }
+    }
+    out
+}
+
+/// Simplifies any geometry using iterative Ramer-Douglas-Peucker with distance tolerance `tolerance`.
+pub fn simplify_rdp(g: Geometry, tolerance: f64) -> Geometry fails { geo_core.GeoError } {
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        fail .InvalidArgument
+    }
+    match g {
+        .Point(_) | .MultiPoint(_) => g.clone()
+        .LineString(ls) => .LineString(LineString { coords: simplify_seq_rdp(ls.coords, tolerance)? })
+        .LinearRing(lr) => {
+            if lr.coords.len() <= 4 { return .LinearRing(lr.clone()) }
+            let s = simplify_seq_rdp(lr.coords, tolerance)?
+            if s.len() < 4 { .LinearRing(lr.clone()) } else { .LinearRing(LinearRing.from_coords(move s)?) }
+        }
+        .MultiLineString(mls) => {
+            let parts = Vec.with_capacity<CoordSeq>(mls.parts.len())
+            for i in 0..mls.parts.len() { parts.push(simplify_seq_rdp(mls.parts[i], tolerance)?) }
+            .MultiLineString(MultiLineString { parts, dim: mls.dim })
+        }
+        .Polygon(poly) => {
+            if poly.is_empty() { return .Polygon(poly.clone()) }
+            let es = simplify_seq_rdp(poly.exterior.coords, tolerance)?
+            let ext = if es.len() >= 4 { LinearRing.from_coords(move es)? } else { poly.exterior.clone() }
+            let holes = Vec.with_capacity<LinearRing>(poly.holes.len())
+            for i in 0..poly.holes.len() {
+                let hs = simplify_seq_rdp(poly.holes[i].coords, tolerance)?
+                if hs.len() >= 4 {
+                    holes.push(LinearRing.from_coords(move hs)?)
+                }
+            }
+            .Polygon(Polygon.new(move ext, move holes))
+        }
+        .MultiPolygon(mp) => {
+            let polys = Vec.with_capacity<Polygon>(mp.polygons.len())
+            for i in 0..mp.polygons.len() {
+                let sub = simplify_rdp(.Polygon(mp.polygons[i].clone()), tolerance)?
+                if sub is .Polygon(p) { polys.push(move p) }
+            }
+            .MultiPolygon(MultiPolygon { polygons: polys, dim: mp.dim })
+        }
+        .GeometryCollection(gc) => {
+            let parts = Vec.with_capacity<Geometry>(gc.parts.len())
+            for i in 0..gc.parts.len() { parts.push(simplify_rdp(gc.parts[i], tolerance)?) }
+            .GeometryCollection(GeometryCollection { parts, dim: gc.dim })
+        }
+    }
+}
+
+// ============================================================================
+// Buffer (Point circle, LineString round-cap/join, Polygon ring offset)
+// ============================================================================
+
+priv fn buffer_point_poly(c: geo_core.Coord2D, dist: f64, quad_segs: u32) -> Polygon fails { geo_core.GeoError } {
+    let n = std.num.max(4u64, quad_segs.to_u64() * 4)
+    let pts = Vec.with_capacity<geo_core.Coord2D>(n)
+    for i in 0..n {
+        let ang = (i.to_f64() / n.to_f64()) * std.f64.TAU
+        pts.push(geo_core.Coord2D { x: c.x + dist * std.f64.cos(ang), y: c.y + dist * std.f64.sin(ang) })
+    }
+    Polygon.new(LinearRing.from_2d_auto_close(pts.view_of())?, [])
+}
+
+priv fn buffer_segment_capsule(a: geo_core.Coord2D, b: geo_core.Coord2D, dist: f64, quad_segs: u32) -> Polygon fails { geo_core.GeoError } {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f64.hypot(dx, dy)
+    if len <= 1e-14 {
+        return buffer_point_poly(a, dist, quad_segs)?
+    }
+    let base_ang = std.f64.atan2(dy, dx)
+    let semi = std.num.max(2u64, quad_segs.to_u64() * 2)
+    let pts = Vec.with_capacity<geo_core.Coord2D>(semi * 2 + 2)
+    // Semicircle around b from base_ang - PI/2 to base_ang + PI/2
+    for i in 0..=semi {
+        let ang = (base_ang - std.f64.HALF_PI) + (i.to_f64() / semi.to_f64()) * std.f64.PI
+        pts.push(geo_core.Coord2D { x: b.x + dist * std.f64.cos(ang), y: b.y + dist * std.f64.sin(ang) })
+    }
+    // Semicircle around a from base_ang + PI/2 to base_ang + 3*PI/2
+    for i in 0..=semi {
+        let ang = (base_ang + std.f64.HALF_PI) + (i.to_f64() / semi.to_f64()) * std.f64.PI
+        pts.push(geo_core.Coord2D { x: a.x + dist * std.f64.cos(ang), y: a.y + dist * std.f64.sin(ang) })
+    }
+    Polygon.new(LinearRing.from_2d_auto_close(pts.view_of())?, [])
+}
+
+priv fn orient_ring(ring: LinearRing, want_ccw: bool) -> LinearRing fails { geo_core.GeoError } {
+    if ring.coords.len() < 4 { return ring.clone() }
+    let sa = ring_signed_area(ring.coords)
+    let is_ccw = sa > 0.0
+    if is_ccw == want_ccw {
+        ring.clone()
+    } else {
+        LinearRing.from_coords(ring.coords.reversed())?
+    }
+}
+
+priv fn offset_ccw_ring(ring: LinearRing, dist: f64, quad_segs: u32) -> Polygon fails { geo_core.GeoError } {
+    let oriented = orient_ring(ring, true)?
+    let n = oriented.coords.len()
+    if n < 4 { return Polygon.empty(.XY) }
+    let m = n - 1
+    let pts = Vec.with_capacity<geo_core.Coord2D>(m * 3)
+    for i in 0..m {
+        let prev = oriented.coords.at_2d_fast(if i == 0 { m - 1 } else { i - 1 })
+        let curr = oriented.coords.at_2d_fast(i)
+        let next = oriented.coords.at_2d_fast((i + 1) % m)
+
+        let d1x = curr.x - prev.x
+        let d1y = curr.y - prev.y
+        let l1 = std.f64.hypot(d1x, d1y)
+        let d2x = next.x - curr.x
+        let d2y = next.y - curr.y
+        let l2 = std.f64.hypot(d2x, d2y)
+        if l1 <= 1e-14 || l2 <= 1e-14 { continue }
+
+        // Outward right-hand unit normals for CCW ring
+        let n1x = d1y / l1
+        let n1y = -d1x / l1
+        let n2x = d2y / l2
+        let n2y = -d2x / l2
+
+        let cross = n1x * n2y - n1y * n2x
+        if dist > 0.0 && cross > 1e-9 {
+            // Convex corner -> round arc from n1 to n2
+            let a1 = std.f64.atan2(n1y, n1x)
+            let a2 = std.f64.atan2(n2y, n2x)
+            let da = a2 - a1
+            while da < 0.0 { da += std.f64.TAU }
+            let steps = std.num.max(1u64, std.f64.ceil(da / (std.f64.HALF_PI / std.num.max(1u32, quad_segs).to_f64())).to_u64())
+            for s in 0..=steps {
+                let ang = a1 + da * (s.to_f64() / steps.to_f64())
+                pts.push(geo_core.Coord2D { x: curr.x + dist * std.f64.cos(ang), y: curr.y + dist * std.f64.sin(ang) })
+            }
+        } else {
+            // Concave / collinear / negative buffer -> miter bisector clamped
+            let bx = n1x + n2x
+            let by = n1y + n2y
+            let blen = std.f64.hypot(bx, by)
+            if blen <= 1e-12 {
+                pts.push(geo_core.Coord2D { x: curr.x + dist * n1x, y: curr.y + dist * n1y })
+            } else {
+                let ux = bx / blen
+                let uy = by / blen
+                let denom = std.f64.max(0.25, ux * n1x + uy * n1y)
+                let scale = dist / denom
+                pts.push(geo_core.Coord2D { x: curr.x + scale * ux, y: curr.y + scale * uy })
+            }
+        }
+    }
+    if pts.len() < 3 {
+        return Polygon.empty(.XY)
+    }
+    Polygon.new(LinearRing.from_2d_auto_close(pts.view_of())?, [])
+}
+
+/// Computes a planar buffer polygon around `g` at distance `distance` (`quad_segs` segments per quarter-circle).
+pub fn buffer(g: Geometry, distance: f64, quad_segs: u32 = 8) -> Geometry fails { geo_core.GeoError } {
+    if !distance.is_finite() { fail .InvalidArgument }
+    if g.is_empty() { return .Polygon(Polygon.empty(.XY)) }
+    if distance == 0.0 { return g.clone() }
+
+    match g {
+        .Point(p) => {
+            if distance <= 0.0 { return .Polygon(Polygon.empty(.XY)) }
+            let .Some(c) = p.coord else { return .Polygon(Polygon.empty(.XY)) }
+            .Polygon(buffer_point_poly(geo_core.Coord2D { x: c.x, y: c.y }, distance, quad_segs)?)
+        }
+        .LineString(ls) => {
+            if distance <= 0.0 || ls.coords.len() < 2 { return .Polygon(Polygon.empty(.XY)) }
+            let acc = buffer_segment_capsule(ls.coords.at_2d_fast(0), ls.coords.at_2d_fast(1), distance, quad_segs)?
+            let cur_polys: Vec<Polygon> = [move acc]
+            for i in 1..(ls.coords.len() - 1) {
+                let cap = buffer_segment_capsule(ls.coords.at_2d_fast(i), ls.coords.at_2d_fast(i + 1), distance, quad_segs)?
+                let next_polys = Vec.new<Polygon>()
+                let merged_cap = false
+                for k in 0..cur_polys.len() {
+                    if !merged_cap {
+                        let u = polygon_union(cur_polys[k], cap)?
+                        for m in 0..u.polygons.len() { next_polys.push(u.polygons[m].clone()) }
+                        merged_cap = true
+                    } else {
+                        next_polys.push(cur_polys[k].clone())
+                    }
+                }
+                cur_polys = next_polys
+            }
+            if cur_polys.len() == 1 {
+                .Polygon(cur_polys[0].clone())
+            } else {
+                .MultiPolygon(MultiPolygon { polygons: cur_polys, dim: .XY })
+            }
+        }
+        .Polygon(poly) => {
+            if poly.is_empty() { return .Polygon(Polygon.empty(.XY)) }
+            .Polygon(offset_ccw_ring(poly.exterior, distance, quad_segs)?)
+        }
+        _ => fail .UnsupportedOperation
+    }
+}
+
+// ============================================================================
+// Sutherland-Hodgman Exact Convex / Bounding-Box Polygon Clipper
+// ============================================================================
+
+priv fn clip_ring_halfplane(pts: [geo_core.Coord2D], edge_a: geo_core.Coord2D, edge_b: geo_core.Coord2D) -> Vec<geo_core.Coord2D> {
+    let n = pts.len()
+    let out = Vec.with_capacity<geo_core.Coord2D>(n + 1)
+    if n == 0 { return out }
+    let ex = edge_b.x - edge_a.x
+    let ey = edge_b.y - edge_a.y
+    for i in 0..n {
+        let s = pts[i]
+        let e = pts[(i + 1) % n]
+        let s_in = ex * (s.y - edge_a.y) - ey * (s.x - edge_a.x) >= -1e-12
+        let e_in = ex * (e.y - edge_a.y) - ey * (e.x - edge_a.x) >= -1e-12
+        if s_in && e_in {
+            out.push(e)
+        } else if s_in && !e_in {
+            let num = ex * (edge_a.y - s.y) - ey * (edge_a.x - s.x)
+            let den = ex * (e.y - s.y) - ey * (e.x - s.x)
+            if den.abs() > 1e-15 {
+                let t = std.f64.clamp(num / den, 0.0, 1.0)
+                out.push(geo_core.Coord2D { x: s.x + t * (e.x - s.x), y: s.y + t * (e.y - s.y) })
+            }
+        } else if !s_in && e_in {
+            let num = ex * (edge_a.y - s.y) - ey * (edge_a.x - s.x)
+            let den = ex * (e.y - s.y) - ey * (e.x - s.x)
+            if den.abs() > 1e-15 {
+                let t = std.f64.clamp(num / den, 0.0, 1.0)
+                out.push(geo_core.Coord2D { x: s.x + t * (e.x - s.x), y: s.y + t * (e.y - s.y) })
+            }
+            out.push(e)
+        }
+    }
+    out
+}
+
+/// Clips a simple polygon's exterior ring against an axis-aligned bounding box.
+pub fn clip_polygon_bbox(poly: Polygon, bb: geo_core.BBox) -> Polygon fails { geo_core.GeoError } {
+    if poly.is_empty() { return Polygon.empty(.XY) }
+    let oriented = orient_ring(poly.exterior, true)?
+    let n = oriented.coords.len()
+    if n < 4 { return Polygon.empty(.XY) }
+    let pts = Vec.with_capacity<geo_core.Coord2D>(n - 1)
+    for i in 0..(n - 1) { pts.push(oriented.coords.at_2d_fast(i)) }
+
+    let c0 = geo_core.Coord2D { x: bb.min_x, y: bb.min_y }
+    let c1 = geo_core.Coord2D { x: bb.max_x, y: bb.min_y }
+    let c2 = geo_core.Coord2D { x: bb.max_x, y: bb.max_y }
+    let c3 = geo_core.Coord2D { x: bb.min_x, y: bb.max_y }
+    pts = clip_ring_halfplane(pts.view_of(), c0, c1)
+    pts = clip_ring_halfplane(pts.view_of(), c1, c2)
+    pts = clip_ring_halfplane(pts.view_of(), c2, c3)
+    pts = clip_ring_halfplane(pts.view_of(), c3, c0)
+    if pts.len() < 3 {
+        return Polygon.empty(.XY)
+    }
+    Polygon.new(LinearRing.from_2d_auto_close(pts.view_of())?, [])
+}
+
+// ============================================================================
+// Planar Segment-Split & Face-Boundary Extraction Boolean Polygon Overlays
+// Unified exact engine for Intersection, Union, Difference, SymDifference
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum BoolOp {
+    Intersection
+    Union
+    Difference
+    SymDifference
+}
+
+priv fn eval_bool_op(op: BoolOp, in_a: bool, in_b: bool) -> bool {
+    match op {
+        .Intersection => in_a && in_b
+        .Union => in_a || in_b
+        .Difference => in_a && !in_b
+        .SymDifference => in_a != in_b
+    }
+}
+
+priv fn pt_eq_eps(a: geo_core.Coord2D, b: geo_core.Coord2D) -> bool {
+    (a.x - b.x).abs() <= 1e-9 && (a.y - b.y).abs() <= 1e-9
+}
+
+priv fn seg_intersection_param(a0: geo_core.Coord2D, a1: geo_core.Coord2D, b0: geo_core.Coord2D, b1: geo_core.Coord2D) -> Option<f64> {
+    let r_x = a1.x - a0.x
+    let r_y = a1.y - a0.y
+    let s_x = b1.x - b0.x
+    let s_y = b1.y - b0.y
+    let denom = r_x * s_y - r_y * s_x
+    if denom.abs() <= 1e-14 {
+        return .None
+    }
+    let qp_x = b0.x - a0.x
+    let qp_y = b0.y - a0.y
+    let t = (qp_x * s_y - qp_y * s_x) / denom
+    let u = (qp_x * r_y - qp_y * r_x) / denom
+    if t >= -1e-11 && t <= 1.0 + 1e-11 && u >= -1e-11 && u <= 1.0 + 1e-11 {
+        .Some(std.f64.clamp(t, 0.0, 1.0))
+    } else {
+        .None
+    }
+}
+
+priv fn project_collinear_param(p: geo_core.Coord2D, a0: geo_core.Coord2D, a1: geo_core.Coord2D) -> Option<f64> {
+    let dx = a1.x - a0.x
+    let dy = a1.y - a0.y
+    let len2 = dx * dx + dy * dy
+    if len2 <= 1e-24 { return .None }
+    let cross = (p.x - a0.x) * dy - (p.y - a0.y) * dx
+    if cross.abs() > 1e-9 * std.f64.sqrt(len2) { return .None }
+    let t = ((p.x - a0.x) * dx + (p.y - a0.y) * dy) / len2
+    if t > 1e-9 && t < 1.0 - 1e-9 { .Some(t) } else { .None }
+}
+
+priv fn dedup_undirected_contains(segs: [(geo_core.Coord2D, geo_core.Coord2D)], u: geo_core.Coord2D, v: geo_core.Coord2D) -> bool {
+    for i in 0..segs.len() {
+        let (a, b) = segs[i]
+        if (pt_eq_eps(a, u) && pt_eq_eps(b, v)) || (pt_eq_eps(a, v) && pt_eq_eps(b, u)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn polygon_boolean_op(a: Polygon, b: Polygon, op: BoolOp) -> MultiPolygon fails { geo_core.GeoError } {
+    if a.is_empty() && b.is_empty() {
+        return MultiPolygon { polygons: [], dim: .XY }
+    }
+    if a.is_empty() {
+        return match op {
+            .Union | .SymDifference => MultiPolygon { polygons: [orient_polygon(b, true)], dim: .XY }
+            .Intersection | .Difference => MultiPolygon { polygons: [], dim: .XY }
+        }
+    }
+    if b.is_empty() {
+        return match op {
+            .Union | .Difference | .SymDifference => MultiPolygon { polygons: [orient_polygon(a, true)], dim: .XY }
+            .Intersection => MultiPolygon { polygons: [], dim: .XY }
+        }
+    }
+
+    let oa = orient_polygon(a, true)
+    let ob = orient_polygon(b, true)
+    let segs_a = poly_all_segs(oa)
+    let segs_b = poly_all_segs(ob)
+    let all_raw = Vec.with_capacity<(geo_core.Coord2D, geo_core.Coord2D)>(segs_a.len() + segs_b.len())
+    for i in 0..segs_a.len() { all_raw.push(segs_a[i]) }
+    for i in 0..segs_b.len() { all_raw.push(segs_b[i]) }
+
+    // Step 1: Split every raw segment at all intersections & collinear endpoints of other segments
+    let atoms = Vec.with_capacity<(geo_core.Coord2D, geo_core.Coord2D)>(all_raw.len() * 2)
+    for i in 0..all_raw.len() {
+        let (u, v) = all_raw[i]
+        if pt_eq_eps(u, v) { continue }
+        let ts = Vec.with_capacity<f64>(8)
+        ts.push(0.0)
+        ts.push(1.0)
+        for j in 0..all_raw.len() {
+            if i == j { continue }
+            let (p, q) = all_raw[j]
+            if seg_intersection_param(u, v, p, q) is .Some(t) {
+                ts.push(t)
+            }
+            if project_collinear_param(p, u, v) is .Some(t) { ts.push(t) }
+            if project_collinear_param(q, u, v) is .Some(t) { ts.push(t) }
+        }
+        ts.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+        let prev_t = ts[0]
+        for k in 1..ts.len() {
+            let cur_t = ts[k]
+            if cur_t - prev_t > 1e-9 {
+                let p0 = geo_core.Coord2D { x: u.x + prev_t * (v.x - u.x), y: u.y + prev_t * (v.y - u.y) }
+                let p1 = geo_core.Coord2D { x: u.x + cur_t * (v.x - u.x), y: u.y + cur_t * (v.y - u.y) }
+                if !pt_eq_eps(p0, p1) && !dedup_undirected_contains(atoms.view_of(), p0, p1) {
+                    atoms.push((p0, p1))
+                }
+                prev_t = cur_t
+            }
+        }
+    }
+
+    // Step 2: Classify left and right neighborhoods of every atomic segment
+    let kept = Vec.with_capacity<(geo_core.Coord2D, geo_core.Coord2D)>(atoms.len())
+    for i in 0..atoms.len() {
+        let (p0, p1) = atoms[i]
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let len = std.f64.hypot(dx, dy)
+        if len <= 1e-12 { continue }
+        let eps = std.f64.min(1e-6, len * 1e-3)
+        let nx = (-dy / len) * eps
+        let ny = (dx / len) * eps
+        let mx = 0.5 * (p0.x + p1.x)
+        let my = 0.5 * (p0.y + p1.y)
+        let left_pt = geo_core.Coord2D { x: mx + nx, y: my + ny }
+        let right_pt = geo_core.Coord2D { x: mx - nx, y: my - ny }
+
+        let l_in = eval_bool_op(op, locate_point_in_polygon(left_pt, oa) is .Interior, locate_point_in_polygon(left_pt, ob) is .Interior)
+        let r_in = eval_bool_op(op, locate_point_in_polygon(right_pt, oa) is .Interior, locate_point_in_polygon(right_pt, ob) is .Interior)
+
+        if l_in && !r_in {
+            kept.push((p0, p1))
+        } else if r_in && !l_in {
+            kept.push((p1, p0))
+        }
+    }
+
+    if kept.is_empty() {
+        return MultiPolygon { polygons: [], dim: .XY }
+    }
+
+    // Step 3: Trace closed directed cycles (turning sharpest right at vertices to keep faces simple)
+    let used = Vec.filled<bool>(kept.len(), false)
+    let exteriors = Vec.new<LinearRing>()
+    let holes = Vec.new<LinearRing>()
+
+    for start_i in 0..kept.len() {
+        if used[start_i] { continue }
+        let ring_pts = Vec.with_capacity<geo_core.Coord2D>(16)
+        let cur_idx = start_i
+        let closed = false
+        for _step in 0..(kept.len() + 2) {
+            used[cur_idx] = true
+            let (u, v) = kept[cur_idx]
+            ring_pts.push(u)
+            if pt_eq_eps(v, ring_pts[0]) && ring_pts.len() >= 3 {
+                closed = true
+                break
+            }
+            // Pick next unused edge starting at `v` minimizing turn angle (sharpest right turn)
+            let in_ang = std.f64.atan2(u.y - v.y, u.x - v.x)
+            let best_next: Option<u64> = .None
+            let best_turn = std.f64.INFINITY
+            for j in 0..kept.len() {
+                if used[j] { continue }
+                if pt_eq_eps(kept[j].0, v) {
+                    let out_ang = std.f64.atan2(kept[j].1.y - v.y, kept[j].1.x - v.x)
+                    let turn = out_ang - in_ang
+                    while turn <= 0.0 { turn += std.f64.TAU }
+                    if turn < best_turn {
+                        best_turn = turn
+                        best_next = .Some(j)
+                    }
+                }
+            }
+            let .Some(nxt) = best_next else { break }
+            cur_idx = nxt
+        }
+        if closed && ring_pts.len() >= 3 {
+            let lr = LinearRing.from_2d_auto_close(ring_pts.view_of())?
+            let sa = ring_signed_area(lr.coords)
+            if sa > 1e-11 {
+                exteriors.push(move lr)
+            } else if sa < -1e-11 {
+                holes.push(move lr)
+            }
+        }
+    }
+
+    // Step 4: Assign each CW hole ring to its smallest containing CCW exterior ring
+    let polys = Vec.with_capacity<Polygon>(exteriors.len())
+    for i in 0..exteriors.len() {
+        polys.push(Polygon.new(exteriors[i].clone(), []))
+    }
+    for h in 0..holes.len() {
+        let hp = holes[h].coords.at_2d_fast(0)
+        let best_owner: Option<u64> = .None
+        let best_area = std.f64.INFINITY
+        for i in 0..polys.len() {
+            if locate_point_in_ring(hp, polys[i].exterior) is .Interior {
+                let area = ring_signed_area(polys[i].exterior.coords).abs()
+                if area < best_area {
+                    best_area = area
+                    best_owner = .Some(i)
+                }
+            }
+        }
+        if best_owner is .Some(oi) {
+            polys[oi].holes.push(holes[h].clone())
+        }
+    }
+    MultiPolygon { polygons: polys, dim: .XY }
+}
+
+pub fn polygon_intersection(a: Polygon, b: Polygon) -> MultiPolygon fails { geo_core.GeoError } {
+    polygon_boolean_op(a, b, .Intersection)?
+}
+
+pub fn polygon_union(a: Polygon, b: Polygon) -> MultiPolygon fails { geo_core.GeoError } {
+    polygon_boolean_op(a, b, .Union)?
+}
+
+pub fn polygon_difference(a: Polygon, b: Polygon) -> MultiPolygon fails { geo_core.GeoError } {
+    polygon_boolean_op(a, b, .Difference)?
+}
+
+pub fn polygon_sym_difference(a: Polygon, b: Polygon) -> MultiPolygon fails { geo_core.GeoError } {
+    polygon_boolean_op(a, b, .SymDifference)?
+}
+
+priv fn clean_ring_pts(r: LinearRing) -> Vec<geo_core.Coord2D> {
+    let out = Vec.with_capacity<geo_core.Coord2D>(r.coords.len())
+    for i in 0..r.coords.len() {
+        let p = r.coords.at_2d_fast(i)
+        if out.is_empty() || !pt_eq_eps(out[out.len() - 1], p) {
+            out.push(p)
+        }
+    }
+    if out.len() >= 2 && pt_eq_eps(out[0], out[out.len() - 1]) {
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+/// Repairs a polygon by deduplicating consecutive vertices, dropping degenerate holes, and fixing OGC orientation.
+pub fn repair_polygon(poly: Polygon) -> Polygon fails { geo_core.GeoError } {
+    if poly.is_empty() { return Polygon.empty(poly.dim) }
+    let ext_pts = clean_ring_pts(poly.exterior)
+    if ext_pts.len() < 3 { return Polygon.empty(poly.dim) }
+    let ext = orient_ring(LinearRing.from_2d_auto_close(ext_pts.view_of())?, true)?
+    let holes = Vec.new<LinearRing>()
+    for i in 0..poly.holes.len() {
+        let hp = clean_ring_pts(poly.holes[i])
+        if hp.len() >= 3 {
+            let hr = orient_ring(LinearRing.from_2d_auto_close(hp.view_of())?, false)?
+            if ring_signed_area(hr.coords).abs() > 1e-12 {
+                holes.push(move hr)
+            }
+        }
+    }
+    Polygon.new(move ext, move holes)
+}

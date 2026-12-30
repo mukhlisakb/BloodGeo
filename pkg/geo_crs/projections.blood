@@ -174,6 +174,11 @@ priv enum NativeProj {
     Wgs84
     WebMercator
     Utm { zone: u32, northern: bool }
+    AntarcticStereo3031
+    ArcticStereo3413
+    LaeaEurope3035
+    ConusAlbers5070
+    WorldEqc4087
 }
 
 priv fn resolve_native_proj(crs: geo_core.Crs) -> NativeProj fails { CrsError } {
@@ -186,9 +191,63 @@ priv fn resolve_native_proj(crs: geo_core.Crs) -> NativeProj fails { CrsError } 
         .Utm { zone: code - 32600, northern: true }
     } else if code >= 32701 && code <= 32760 {
         .Utm { zone: code - 32700, northern: false }
+    } else if code == 3031 {
+        .AntarcticStereo3031
+    } else if code == 3413 {
+        .ArcticStereo3413
+    } else if code == 3035 {
+        .LaeaEurope3035
+    } else if code == 5070 {
+        .ConusAlbers5070
+    } else if code == 4087 {
+        .WorldEqc4087
     } else {
         fail .UnsupportedProjection
     }
+}
+
+priv const PARAMS_3031: PolarStereoParams = PolarStereoParams {
+    lon0_deg: 0.0
+    lat_ts_deg: -71.0
+    northern: false
+    false_easting: 0.0
+    false_northing: 0.0
+    ellipsoid: geo_core.ELLIPSOID_WGS84
+}
+
+priv const PARAMS_3413: PolarStereoParams = PolarStereoParams {
+    lon0_deg: -45.0
+    lat_ts_deg: 70.0
+    northern: true
+    false_easting: 0.0
+    false_northing: 0.0
+    ellipsoid: geo_core.ELLIPSOID_WGS84
+}
+
+priv const PARAMS_3035: LaeaParams = LaeaParams {
+    lon0_deg: 10.0
+    lat0_deg: 52.0
+    false_easting: 4321000.0
+    false_northing: 3210000.0
+    ellipsoid: geo_core.ELLIPSOID_GRS80
+}
+
+priv const PARAMS_5070: AlbersParams = AlbersParams {
+    lon0_deg: -96.0
+    lat0_deg: 23.0
+    lat1_deg: 29.5
+    lat2_deg: 45.5
+    false_easting: 0.0
+    false_northing: 0.0
+    ellipsoid: geo_core.ELLIPSOID_GRS80
+}
+
+priv const PARAMS_4087: EqcParams = EqcParams {
+    lon0_deg: 0.0
+    lat_ts_deg: 0.0
+    false_easting: 0.0
+    false_northing: 0.0
+    ellipsoid: geo_core.ELLIPSOID_WGS84
 }
 
 /// Axis-order-aware coordinate transformer between any two natively supported CRS definitions.
@@ -225,12 +284,22 @@ pub fn Transformer.transform_point(tx: Transformer, p: geo_core.Coord2D) -> geo_
             .Wgs84 => in_p
             .WebMercator => web_mercator_to_wgs84(in_p.x, in_p.y)?
             .Utm { zone, northern } => utm_to_wgs84(in_p.x, in_p.y, zone, northern)?
+            .AntarcticStereo3031 => polar_stereo_inverse(in_p.x, in_p.y, PARAMS_3031)?
+            .ArcticStereo3413 => polar_stereo_inverse(in_p.x, in_p.y, PARAMS_3413)?
+            .LaeaEurope3035 => laea_inverse(in_p.x, in_p.y, PARAMS_3035)?
+            .ConusAlbers5070 => albers_inverse(in_p.x, in_p.y, PARAMS_5070)?
+            .WorldEqc4087 => eqc_inverse(in_p.x, in_p.y, PARAMS_4087)?
         }
         // Step 2: Convert WGS84 -> destination
         match tx.dst {
             .Wgs84 => wgs
             .WebMercator => wgs84_to_web_mercator(wgs.x, wgs.y)?
             .Utm { zone, northern } => wgs84_to_utm(wgs.x, wgs.y, zone, northern)?
+            .AntarcticStereo3031 => polar_stereo_forward(wgs.x, wgs.y, PARAMS_3031)?
+            .ArcticStereo3413 => polar_stereo_forward(wgs.x, wgs.y, PARAMS_3413)?
+            .LaeaEurope3035 => laea_forward(wgs.x, wgs.y, PARAMS_3035)?
+            .ConusAlbers5070 => albers_forward(wgs.x, wgs.y, PARAMS_5070)?
+            .WorldEqc4087 => eqc_forward(wgs.x, wgs.y, PARAMS_4087)?
         }
     }
     if tx.swap_out { geo_core.Coord2D { x: out_en.y, y: out_en.x } } else { out_en }

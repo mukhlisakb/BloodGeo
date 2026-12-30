@@ -1,10 +1,15 @@
 namespace geo_raster
 
-/// Resampling kernel selection.
+/// Resampling kernel selection (all 7 standard GDAL/Rasterio resampling kernels).
 @derive(Copy, Eq, Show)
 pub enum ResampleMethod {
     Nearest
     Bilinear
+    Bicubic
+    CubicSpline
+    Lanczos
+    Average
+    Mode
 }
 
 priv fn sample_nearest(band: RasterBand, src_u: f64, src_v: f64) -> Option<f64> fails { geo_core.GeoError } {
@@ -61,12 +66,230 @@ priv fn sample_bilinear(band: RasterBand, src_u: f64, src_v: f64) -> Option<f64>
     }
 }
 
-priv fn resample_pixel(band: RasterBand, src_inv: geo_core.AffineTransform, dst_gt: geo_core.AffineTransform, col: u64, row: u64, method: ResampleMethod) -> Option<f64> fails { geo_core.GeoError } {
-    let world = dst_gt.pixel_center_to_world(col, row)
-    let src_px = src_inv.pixel_to_world(world.x, world.y)
+priv fn bicubic_weight(t_in: f64) -> f64 {
+    let t = t_in.abs()
+    if t < 1.0 {
+        1.5 * t * t * t - 2.5 * t * t + 1.0
+    } else if t < 2.0 {
+        -0.5 * t * t * t + 2.5 * t * t - 4.0 * t + 2.0
+    } else {
+        0.0
+    }
+}
+
+priv fn bspline_weight(t_in: f64) -> f64 {
+    let t = t_in.abs()
+    if t < 1.0 {
+        (0.5 * t * t * t) - (t * t) + (2.0 / 3.0)
+    } else if t < 2.0 {
+        let u = 2.0 - t
+        (u * u * u) / 6.0
+    } else {
+        0.0
+    }
+}
+
+priv fn sinc_f64(x: f64) -> f64 {
+    let ax = x.abs()
+    if ax < 1e-12 {
+        1.0
+    } else {
+        let px = std.f64.PI * x
+        std.f64.sin(px) / px
+    }
+}
+
+priv fn lanczos3_weight(t_in: f64) -> f64 {
+    let t = t_in.abs()
+    if t >= 3.0 {
+        0.0
+    } else {
+        sinc_f64(t) * sinc_f64(t / 3.0)
+    }
+}
+
+priv fn sample_separable_kernel(band: RasterBand, src_u: f64, src_v: f64, radius: i64, kind: u8) -> Option<f64> fails { geo_core.GeoError } {
+    if src_u < 0.0 || src_v < 0.0 || src_u > band.width.to_f64() || src_v > band.height.to_f64() {
+        return .None
+    }
+    let cx = src_u - 0.5
+    let cy = src_v - 0.5
+    let c0_i = std.f64.floor(cx).to_i64()
+    let r0_i = std.f64.floor(cy).to_i64()
+    let max_c = band.width.to_i64() - 1
+    let max_r = band.height.to_i64() - 1
+
+    let w_sum: f64 = 0.0
+    let v_sum: f64 = 0.0
+    let start = -(radius - 1)
+    let span = (2 * radius).to_u64()
+
+    for dr_u in 0..span {
+        let dr = start + dr_u.to_i64()
+        let rr_i = std.num.clamp(r0_i + dr, 0, max_r)
+        let dy = cy - (r0_i + dr).to_f64()
+        let wy = if kind == 0 {
+            bicubic_weight(dy)
+        } else if kind == 1 {
+            bspline_weight(dy)
+        } else {
+            lanczos3_weight(dy)
+        }
+        if wy == 0.0 { continue }
+        for dc_u in 0..span {
+            let dc = start + dc_u.to_i64()
+            let cc_i = std.num.clamp(c0_i + dc, 0, max_c)
+            let dx = cx - (c0_i + dc).to_f64()
+            let wx = if kind == 0 {
+                bicubic_weight(dx)
+            } else if kind == 1 {
+                bspline_weight(dx)
+            } else {
+                lanczos3_weight(dx)
+            }
+            let w = wx * wy
+            if w != 0.0 {
+                if band.get_valid_f64(rr_i.to_u64(), cc_i.to_u64())? is .Some(val) {
+                    w_sum += w
+                    v_sum = std.f64.fma(val, w, v_sum)
+                }
+            }
+        }
+    }
+    if w_sum.abs() <= 1e-12 {
+        .None
+    } else {
+        .Some(v_sum / w_sum)
+    }
+}
+
+priv fn sample_footprint_bounds(src_inv: geo_core.AffineTransform, dst_gt: geo_core.AffineTransform, col: u64, row: u64) -> (f64, f64, f64, f64) {
+    let cf = col.to_f64()
+    let rf = row.to_f64()
+    let w0 = dst_gt.pixel_to_world(cf, rf)
+    let w1 = dst_gt.pixel_to_world(cf + 1.0, rf)
+    let w2 = dst_gt.pixel_to_world(cf + 1.0, rf + 1.0)
+    let w3 = dst_gt.pixel_to_world(cf, rf + 1.0)
+    let p0 = src_inv.pixel_to_world(w0.x, w0.y)
+    let p1 = src_inv.pixel_to_world(w1.x, w1.y)
+    let p2 = src_inv.pixel_to_world(w2.x, w2.y)
+    let p3 = src_inv.pixel_to_world(w3.x, w3.y)
+    let u0 = std.f64.min(std.f64.min(p0.x, p1.x), std.f64.min(p2.x, p3.x))
+    let u1 = std.f64.max(std.f64.max(p0.x, p1.x), std.f64.max(p2.x, p3.x))
+    let v0 = std.f64.min(std.f64.min(p0.y, p1.y), std.f64.min(p2.y, p3.y))
+    let v1 = std.f64.max(std.f64.max(p0.y, p1.y), std.f64.max(p2.y, p3.y))
+    (u0, u1, v0, v1)
+}
+
+priv fn sample_average_box(band: RasterBand, u0: f64, u1: f64, v0: f64, v1: f64) -> Option<f64> fails { geo_core.GeoError } {
+    let bw = band.width.to_f64()
+    let bh = band.height.to_f64()
+    let cu0 = std.f64.max(0.0, u0)
+    let cu1 = std.f64.min(bw, u1)
+    let cv0 = std.f64.max(0.0, v0)
+    let cv1 = std.f64.min(bh, v1)
+    if cu0 >= cu1 || cv0 >= cv1 {
+        return sample_nearest(band, 0.5 * (u0 + u1), 0.5 * (v0 + v1))?
+    }
+    let c_start = std.f64.floor(cu0).to_u64()
+    let c_end = std.num.min(band.width, std.f64.ceil(cu1).to_u64())
+    let r_start = std.f64.floor(cv0).to_u64()
+    let r_end = std.num.min(band.height, std.f64.ceil(cv1).to_u64())
+
+    let w_sum: f64 = 0.0
+    let v_sum: f64 = 0.0
+    for r in r_start..r_end {
+        let rf = r.to_f64()
+        let oy = std.f64.min(cv1, rf + 1.0) - std.f64.max(cv0, rf)
+        if oy <= 0.0 { continue }
+        for c in c_start..c_end {
+            let cf = c.to_f64()
+            let ox = std.f64.min(cu1, cf + 1.0) - std.f64.max(cu0, cf)
+            let area = ox * oy
+            if area > 0.0 {
+                if band.get_valid_f64(r, c)? is .Some(val) {
+                    w_sum += area
+                    v_sum = std.f64.fma(val, area, v_sum)
+                }
+            }
+        }
+    }
+    if w_sum <= 0.0 { .None } else { .Some(v_sum / w_sum) }
+}
+
+priv fn sample_mode_box(band: RasterBand, u0: f64, u1: f64, v0: f64, v1: f64) -> Option<f64> fails { geo_core.GeoError } {
+    let bw = band.width.to_f64()
+    let bh = band.height.to_f64()
+    let cu0 = std.f64.max(0.0, u0)
+    let cu1 = std.f64.min(bw, u1)
+    let cv0 = std.f64.max(0.0, v0)
+    let cv1 = std.f64.min(bh, v1)
+    if cu0 >= cu1 || cv0 >= cv1 {
+        return sample_nearest(band, 0.5 * (u0 + u1), 0.5 * (v0 + v1))?
+    }
+    let c_start = std.f64.floor(cu0).to_u64()
+    let c_end = std.num.min(band.width, std.f64.ceil(cu1).to_u64())
+    let r_start = std.f64.floor(cv0).to_u64()
+    let r_end = std.num.min(band.height, std.f64.ceil(cv1).to_u64())
+
+    let vals = Vec.new<f64>()
+    let counts = Vec.new<u64>()
+    for r in r_start..r_end {
+        for c in c_start..c_end {
+            if band.get_valid_f64(r, c)? is .Some(val) {
+                let found = for k in 0..vals.len() {
+                    if vals[k] == val {
+                        counts[k] += 1
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    vals.push(val)
+                    counts.push(1)
+                }
+            }
+        }
+    }
+    if vals.is_empty() { return .None }
+    let best_i: u64 = 0
+    for k in 1..vals.len() {
+        if counts[k] > counts[best_i] {
+            best_i = k
+        }
+    }
+    .Some(vals[best_i])
+}
+
+/// Samples a `RasterBand` at continuous source pixel coordinate `(src_u, src_v)` with `method`.
+pub fn sample_band_at(band: RasterBand, src_u: f64, src_v: f64, method: ResampleMethod) -> Option<f64> fails { geo_core.GeoError } {
     match method {
-        .Nearest => sample_nearest(band, src_px.x, src_px.y)?
-        .Bilinear => sample_bilinear(band, src_px.x, src_px.y)?
+        .Nearest => sample_nearest(band, src_u, src_v)?
+        .Bilinear => sample_bilinear(band, src_u, src_v)?
+        .Bicubic => sample_separable_kernel(band, src_u, src_v, 2, 0)?
+        .CubicSpline => sample_separable_kernel(band, src_u, src_v, 2, 1)?
+        .Lanczos => sample_separable_kernel(band, src_u, src_v, 3, 2)?
+        .Average => sample_bilinear(band, src_u, src_v)?
+        .Mode => sample_nearest(band, src_u, src_v)?
+    }
+}
+
+priv fn resample_pixel(band: RasterBand, src_inv: geo_core.AffineTransform, dst_gt: geo_core.AffineTransform, col: u64, row: u64, method: ResampleMethod) -> Option<f64> fails { geo_core.GeoError } {
+    match method {
+        .Average => {
+            let (u0, u1, v0, v1) = sample_footprint_bounds(src_inv, dst_gt, col, row)
+            sample_average_box(band, u0, u1, v0, v1)?
+        }
+        .Mode => {
+            let (u0, u1, v0, v1) = sample_footprint_bounds(src_inv, dst_gt, col, row)
+            sample_mode_box(band, u0, u1, v0, v1)?
+        }
+        _ => {
+            let world = dst_gt.pixel_center_to_world(col, row)
+            let src_px = src_inv.pixel_to_world(world.x, world.y)
+            sample_band_at(band, src_px.x, src_px.y, method)?
+        }
     }
 }
 

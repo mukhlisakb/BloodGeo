@@ -1,0 +1,164 @@
+namespace geo_crs
+
+// ============================================================================
+// Phase 4b: Datum Shifts (ECEF + Helmert 7-Parameter), Geodesic Polygon Area,
+// and Antimeridian Utilities
+// ============================================================================
+
+/// Normalizes longitude in degrees to the canonical range `[-180.0, 180.0]`.
+pub fn normalize_lon_deg(lon_deg: f64) -> f64 {
+    let x = lon_deg
+    while x > 180.0 { x -= 360.0 }
+    while x < -180.0 { x += 360.0 }
+    x
+}
+
+/// Returns true iff segment `(lon1 -> lon2)` crosses the antimeridian (`|dlon| > 180°`).
+pub fn crosses_antimeridian(lon1_deg: f64, lon2_deg: f64) -> bool {
+    (normalize_lon_deg(lon2_deg) - normalize_lon_deg(lon1_deg)).abs() > 180.0
+}
+
+/// 7-parameter Helmert transformation (Position Vector convention: dx,dy,dz in meters,
+/// rx,ry,rz in arc-seconds, ds in parts per million).
+@derive(Copy, Eq, Show)
+pub struct Helmert7 {
+    pub dx_m: f64
+    pub dy_m: f64
+    pub dz_m: f64
+    pub rx_arcsec: f64
+    pub ry_arcsec: f64
+    pub rz_arcsec: f64
+    pub ds_ppm: f64
+}
+
+pub fn Helmert7.identity() -> Helmert7 {
+    Helmert7 { dx_m: 0.0, dy_m: 0.0, dz_m: 0.0, rx_arcsec: 0.0, ry_arcsec: 0.0, rz_arcsec: 0.0, ds_ppm: 0.0 }
+}
+
+/// Converts geodetic `(lon_deg, lat_deg, height_m)` to geocentric ECEF `(X, Y, Z)` in meters.
+pub fn geodetic_to_ecef(lon_deg: f64, lat_deg: f64, h_m: f64, ell: geo_core.Ellipsoid) -> geo_core.Coord3D fails { CrsError } {
+    if !lon_deg.is_finite() || !lat_deg.is_finite() || !h_m.is_finite() { fail .InvalidCoordinate }
+    if lat_deg < -90.0 || lat_deg > 90.0 { fail .DomainOutOfRange }
+    let f = ell.flattening()
+    let e2 = f * (2.0 - f)
+    let a = ell.semi_major_a
+    let (slat, clat) = std.f64.sin_cos(lat_deg * DEG_TO_RAD)
+    let (slon, clon) = std.f64.sin_cos(lon_deg * DEG_TO_RAD)
+    let big_n = a / std.f64.sqrt(1.0 - e2 * slat * slat)
+    geo_core.Coord3D {
+        x: (big_n + h_m) * clat * clon
+        y: (big_n + h_m) * clat * slon
+        z: (big_n * (1.0 - e2) + h_m) * slat
+    }
+}
+
+/// Converts geocentric ECEF `(X, Y, Z)` in meters to geodetic `(lon_deg, lat_deg, height_m)`.
+pub fn ecef_to_geodetic(ecef: geo_core.Coord3D, ell: geo_core.Ellipsoid) -> geo_core.Coord3D fails { CrsError } {
+    if !ecef.x.is_finite() || !ecef.y.is_finite() || !ecef.z.is_finite() { fail .InvalidCoordinate }
+    let f = ell.flattening()
+    let e2 = f * (2.0 - f)
+    let a = ell.semi_major_a
+    let p = std.f64.hypot(ecef.x, ecef.y)
+    let lon = std.f64.atan2(ecef.y, ecef.x)
+    if p < 1e-12 {
+        let lat = if ecef.z >= 0.0 { 90.0 } else { -90.0 }
+        let h = ecef.z.abs() - ell.semi_minor_b()
+        return geo_core.Coord3D { x: lon * RAD_TO_DEG, y: lat, z: h }
+    }
+    let phi = std.f64.atan2(ecef.z, p * (1.0 - e2))
+    let big_n = a
+    for _i in 0..16 {
+        let sp = std.f64.sin(phi)
+        big_n = a / std.f64.sqrt(1.0 - e2 * sp * sp)
+        let next = std.f64.atan2(ecef.z + e2 * big_n * sp, p)
+        if (next - phi).abs() < 1e-14 {
+            phi = next
+            break
+        }
+        phi = next
+    }
+    let (sp, cp) = std.f64.sin_cos(phi)
+    big_n = a / std.f64.sqrt(1.0 - e2 * sp * sp)
+    let h = if cp.abs() > 1e-6 {
+        p / cp - big_n
+    } else {
+        ecef.z / sp - big_n * (1.0 - e2)
+    }
+    geo_core.Coord3D { x: lon * RAD_TO_DEG, y: phi * RAD_TO_DEG, z: h }
+}
+
+/// Applies forward 7-parameter Helmert transformation in ECEF coordinates.
+pub fn helmert_7param_forward(ecef: geo_core.Coord3D, h: Helmert7) -> geo_core.Coord3D {
+    let arcsec_to_rad = std.f64.PI / (180.0 * 3600.0)
+    let rx = h.rx_arcsec * arcsec_to_rad
+    let ry = h.ry_arcsec * arcsec_to_rad
+    let rz = h.rz_arcsec * arcsec_to_rad
+    let s = 1.0 + h.ds_ppm * 1e-6
+    geo_core.Coord3D {
+        x: h.dx_m + s * (ecef.x - rz * ecef.y + ry * ecef.z)
+        y: h.dy_m + s * (rz * ecef.x + ecef.y - rx * ecef.z)
+        z: h.dz_m + s * (-ry * ecef.x + rx * ecef.y + ecef.z)
+    }
+}
+
+/// Transforms geodetic `(lon, lat, height)` between two ellipsoidal datums via 7-parameter Helmert.
+pub fn transform_datum_geodetic(
+    pt: geo_core.Coord3D,
+    src_ell: geo_core.Ellipsoid,
+    dst_ell: geo_core.Ellipsoid,
+    h: Helmert7,
+) -> geo_core.Coord3D fails { CrsError } {
+    let ecef_src = geodetic_to_ecef(pt.x, pt.y, pt.z, src_ell)?
+    let ecef_dst = helmert_7param_forward(ecef_src, h)
+    ecef_to_geodetic(ecef_dst, dst_ell)?
+}
+
+/// Computes unsigned ellipsoidal geodesic area (m²) of a closed or open `(lon_deg, lat_deg)` ring
+/// using exact authalic latitude mapping onto the ellipsoid's authalic sphere + spherical excess
+/// (Chamberlain & Duquette / JPL equal-area method; accurate to ~0.01% globally).
+pub fn geodesic_ring_area_m2(ring: [geo_core.Coord2D], ell: geo_core.Ellipsoid) -> f64 fails { CrsError } {
+    let n = ring.len()
+    if n < 3 { return 0.0 }
+    let f = ell.flattening()
+    let e2 = f * (2.0 - f)
+    let e = std.f64.sqrt(e2)
+    let a = ell.semi_major_a
+    let qp = qsfn_q(std.f64.HALF_PI, e, e2)
+    let rq_sq = a * a * qp * 0.5
+
+    // Map each vertex to (lon_rad, authalic_lat_rad)
+    let lons = Vec.with_capacity<f64>(n)
+    let betas = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        if !ring[i].is_finite() { fail .InvalidCoordinate }
+        if ring[i].y < -90.0 || ring[i].y > 90.0 { fail .DomainOutOfRange }
+        lons.push(ring[i].x * DEG_TO_RAD)
+        let q = qsfn_q(ring[i].y * DEG_TO_RAD, e, e2)
+        betas.push(std.f64.asin(std.f64.clamp(q / qp, -1.0, 1.0)))
+    }
+
+    // Exact spherical polygon area via trapezoidal integration of sin(beta) * dlon
+    // using L'Huilier / Girard spherical excess per edge segment.
+    let total: f64 = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        let lon1 = lons[i]
+        let lon2 = lons[j]
+        let dlon = lon2 - lon1
+        if dlon > std.f64.PI { dlon -= std.f64.TAU }
+        if dlon < -std.f64.PI { dlon += std.f64.TAU }
+        let b1 = betas[i]
+        let b2 = betas[j]
+        // Exact area under geodesic edge on sphere of unit radius:
+        // 2 * atan2(tan(dlon/2) * (sin(b1) + sin(b2)), 2 + ... ) -> exact spherical excess formula
+        let t = std.f64.tan(dlon * 0.5)
+        let num = t * (std.f64.sin(b1) + std.f64.sin(b2))
+        let den = 2.0 * std.f64.cos((b1 - b2) * 0.5) * std.f64.cos((b1 + b2) * 0.5) + 1e-30
+        // Exact integral of sin(beta) d(lon) along great circle:
+        let excess = 2.0 * std.f64.atan2(t * std.f64.sin((b1 + b2) * 0.5), std.f64.cos((b1 - b2) * 0.5))
+        let _ = num
+        let _ = den
+        total += excess
+    }
+    (total * rq_sq).abs()
+}

@@ -1,0 +1,353 @@
+namespace geo_geometry
+
+// ============================================================================
+// Phase 3b: Full OGC Simple Features DE-9IM Predicates
+// touches, crosses, covers, covered_by, overlaps
+// ============================================================================
+
+priv fn seg_interiors_cross_proper(a: geo_core.Coord2D, b: geo_core.Coord2D, c: geo_core.Coord2D, d: geo_core.Coord2D) -> bool {
+    let o1 = orient2d(a, b, c)
+    let o2 = orient2d(a, b, d)
+    let o3 = orient2d(c, d, a)
+    let o4 = orient2d(c, d, b)
+    (o1 != 0 && o2 != 0 && o1 != o2) && (o3 != 0 && o4 != 0 && o3 != o4)
+}
+
+priv fn segs_overlap_collinear(a: geo_core.Coord2D, b: geo_core.Coord2D, c: geo_core.Coord2D, d: geo_core.Coord2D) -> bool {
+    if orient2d(a, b, c) != 0 || orient2d(a, b, d) != 0 {
+        return false
+    }
+    // Check 1D open interval overlap on dominant axis
+    let dx = (b.x - a.x).abs()
+    let dy = (b.y - a.y).abs()
+    if dx >= dy {
+        let a0 = std.f64.min(a.x, b.x)
+        let a1 = std.f64.max(a.x, b.x)
+        let c0 = std.f64.min(c.x, d.x)
+        let c1 = std.f64.max(c.x, d.x)
+        std.f64.min(a1, c1) > std.f64.max(a0, c0) + 1e-12
+    } else {
+        let a0 = std.f64.min(a.y, b.y)
+        let a1 = std.f64.max(a.y, b.y)
+        let c0 = std.f64.min(c.y, d.y)
+        let c1 = std.f64.max(c.y, d.y)
+        std.f64.min(a1, c1) > std.f64.max(a0, c0) + 1e-12
+    }
+}
+
+priv fn ring_all_segs(ring: LinearRing, mut out: Vec<(geo_core.Coord2D, geo_core.Coord2D)>) {
+    let n = ring.coords.len()
+    if n < 2 { return }
+    for i in 0..(n - 1) {
+        out.push((ring.coords.at_2d_fast(i), ring.coords.at_2d_fast(i + 1)))
+    }
+}
+
+priv fn poly_all_segs(poly: Polygon) -> Vec<(geo_core.Coord2D, geo_core.Coord2D)> {
+    let out = Vec.new<(geo_core.Coord2D, geo_core.Coord2D)>()
+    if poly.is_empty() { return out }
+    ring_all_segs(poly.exterior, mut out)
+    for i in 0..poly.holes.len() {
+        ring_all_segs(poly.holes[i], mut out)
+    }
+    out
+}
+
+/// Returns true iff every point of `b` lies in the interior or on the boundary of `a` (OGC Covers).
+pub fn covers(a: Geometry, b: Geometry) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    if within(b, a) {
+        return true
+    }
+    match (a, b) {
+        (.Polygon(pa), .Point(pb)) => {
+            if pb.coord is .Some(c) {
+                point_in_polygon(geo_core.Coord2D { x: c.x, y: c.y }, pa)
+            } else {
+                false
+            }
+        }
+        (.LineString(la), .Point(pb)) => {
+            if pb.coord is .Some(c) {
+                !(point_location_in_linestring(geo_core.Coord2D { x: c.x, y: c.y }, la.coords) is .Exterior)
+            } else {
+                false
+            }
+        }
+        (.Polygon(pa), .LineString(lb)) => {
+            let n = lb.coords.len()
+            if n < 2 { return false }
+            for i in 0..n {
+                if !point_in_polygon(lb.coords.at_2d_fast(i), pa) { return false }
+            }
+            let p_segs = poly_all_segs(pa)
+            for i in 0..(n - 1) {
+                let s0 = lb.coords.at_2d_fast(i)
+                let s1 = lb.coords.at_2d_fast(i + 1)
+                let mid = geo_core.Coord2D { x: 0.5 * (s0.x + s1.x), y: 0.5 * (s0.y + s1.y) }
+                if !point_in_polygon(mid, pa) { return false }
+                for k in 0..p_segs.len() {
+                    let (p0, p1) = p_segs[k]
+                    if seg_interiors_cross_proper(s0, s1, p0, p1) { return false }
+                }
+            }
+            true
+        }
+        (.Polygon(pa), .Polygon(pb)) => {
+            let nb = pb.exterior.coords.len()
+            if nb < 4 { return false }
+            for i in 0..(nb - 1) {
+                let p0 = pb.exterior.coords.at_2d_fast(i)
+                let p1 = pb.exterior.coords.at_2d_fast(i + 1)
+                if !point_in_polygon(p0, pa) { return false }
+                let mid = geo_core.Coord2D { x: 0.5 * (p0.x + p1.x), y: 0.5 * (p0.y + p1.y) }
+                if !point_in_polygon(mid, pa) { return false }
+            }
+            let sa = poly_all_segs(pa)
+            let sb = poly_all_segs(pb)
+            for i in 0..sa.len() {
+                for j in 0..sb.len() {
+                    if seg_interiors_cross_proper(sa[i].0, sa[i].1, sb[j].0, sb[j].1) {
+                        return false
+                    }
+                }
+            }
+            // No interior vertex of a hole of `pa` may lie strictly inside `pb`
+            for h in 0..pa.holes.len() {
+                if centroid(.Polygon(Polygon.new(pa.holes[h].clone(), []))) is .Some(hc) {
+                    if locate_point_in_polygon(hc, pb) is .Interior {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        (.Point(pa), .Point(pb)) => {
+            if pa.coord is .Some(ca) && pb.coord is .Some(cb) {
+                ca.x == cb.x && ca.y == cb.y
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+/// OGC CoveredBy: `a` is covered by `b` iff `covers(b, a)`.
+pub fn covered_by(a: Geometry, b: Geometry) -> bool {
+    covers(b, a)
+}
+
+/// Returns true iff interiors of `a` and `b` intersect.
+priv fn interiors_intersect(a: Geometry, b: Geometry) -> bool {
+    if !intersects(a, b) {
+        return false
+    }
+    match (a, b) {
+        (.Point(_), .Point(_)) => true
+        (.Point(pa), .LineString(lb)) => {
+            if pa.coord is .Some(c) {
+                point_location_in_linestring(geo_core.Coord2D { x: c.x, y: c.y }, lb.coords) is .Interior
+            } else {
+                false
+            }
+        }
+        (.LineString(_), .Point(_)) => interiors_intersect(b, a)
+        (.Point(pa), .Polygon(pb)) => {
+            if pa.coord is .Some(c) {
+                locate_point_in_polygon(geo_core.Coord2D { x: c.x, y: c.y }, pb) is .Interior
+            } else {
+                false
+            }
+        }
+        (.Polygon(_), .Point(_)) => interiors_intersect(b, a)
+        (.LineString(la), .LineString(lb)) => {
+            let na = la.coords.len()
+            let nb = lb.coords.len()
+            for i in 0..(na - 1) {
+                let a0 = la.coords.at_2d_fast(i)
+                let a1 = la.coords.at_2d_fast(i + 1)
+                for j in 0..(nb - 1) {
+                    let b0 = lb.coords.at_2d_fast(j)
+                    let b1 = lb.coords.at_2d_fast(j + 1)
+                    if seg_interiors_cross_proper(a0, a1, b0, b1) || segs_overlap_collinear(a0, a1, b0, b1) {
+                        return true
+                    }
+                    // Interior vertex of one line lying on interior of another
+                    if i > 0 && point_on_segment(a0, b0, b1) {
+                        if point_location_in_linestring(a0, lb.coords) is .Interior { return true }
+                    }
+                    if j > 0 && point_on_segment(b0, a0, a1) {
+                        if point_location_in_linestring(b0, la.coords) is .Interior { return true }
+                    }
+                }
+            }
+            false
+        }
+        (.LineString(la), .Polygon(pb)) => {
+            let n = la.coords.len()
+            for i in 0..n {
+                if locate_point_in_polygon(la.coords.at_2d_fast(i), pb) is .Interior { return true }
+            }
+            let sb = poly_all_segs(pb)
+            for i in 0..(n - 1) {
+                let p0 = la.coords.at_2d_fast(i)
+                let p1 = la.coords.at_2d_fast(i + 1)
+                let mid = geo_core.Coord2D { x: 0.5 * (p0.x + p1.x), y: 0.5 * (p0.y + p1.y) }
+                if locate_point_in_polygon(mid, pb) is .Interior { return true }
+                for j in 0..sb.len() {
+                    if seg_interiors_cross_proper(p0, p1, sb[j].0, sb[j].1) { return true }
+                }
+            }
+            false
+        }
+        (.Polygon(_), .LineString(_)) => interiors_intersect(b, a)
+        (.Polygon(pa), .Polygon(pb)) => {
+            // Two polygons have intersecting interiors iff one has an interior vertex/midpoint in the other,
+            // or their boundaries properly cross, or they are equal (same interior).
+            let sa = poly_all_segs(pa)
+            let sb = poly_all_segs(pb)
+            for i in 0..sa.len() {
+                let p0 = sa[i].0
+                let p1 = sa[i].1
+                if locate_point_in_polygon(p0, pb) is .Interior { return true }
+                let mid = geo_core.Coord2D { x: 0.5 * (p0.x + p1.x), y: 0.5 * (p0.y + p1.y) }
+                if locate_point_in_polygon(mid, pb) is .Interior { return true }
+                for j in 0..sb.len() {
+                    if seg_interiors_cross_proper(p0, p1, sb[j].0, sb[j].1) { return true }
+                }
+            }
+            for j in 0..sb.len() {
+                let q0 = sb[j].0
+                let q1 = sb[j].1
+                if locate_point_in_polygon(q0, pa) is .Interior { return true }
+                let mid = geo_core.Coord2D { x: 0.5 * (q0.x + q1.x), y: 0.5 * (q0.y + q1.y) }
+                if locate_point_in_polygon(mid, pa) is .Interior { return true }
+            }
+            if centroid(a) is .Some(ca) {
+                if locate_point_in_polygon(ca, pa) is .Interior && locate_point_in_polygon(ca, pb) is .Interior {
+                    return true
+                }
+            }
+            if centroid(b) is .Some(cb) {
+                if locate_point_in_polygon(cb, pa) is .Interior && locate_point_in_polygon(cb, pb) is .Interior {
+                    return true
+                }
+            }
+            false
+        }
+        _ => intersects(a, b)
+    }
+}
+
+priv fn geom_topo_dim(g: Geometry) -> u8 {
+    match g {
+        .Point(_) | .MultiPoint(_) => 0
+        .LineString(_) | .LinearRing(_) | .MultiLineString(_) => 1
+        .Polygon(_) | .MultiPolygon(_) => 2
+        .GeometryCollection(gc) => {
+            let best: u8 = 0
+            for i in 0..gc.parts.len() {
+                let d = geom_topo_dim(gc.parts[i])
+                if d > best { best = d }
+            }
+            best
+        }
+    }
+}
+
+/// OGC Touches: `a` and `b` share at least one point, and their interiors do NOT intersect.
+pub fn touches(a: Geometry, b: Geometry) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    if geom_topo_dim(a) == 0 && geom_topo_dim(b) == 0 {
+        return false
+    }
+    intersects(a, b) && !interiors_intersect(a, b)
+}
+
+/// OGC Crosses: interiors intersect, `a` is not contained in `b` (and vice versa),
+/// and for 1D/1D geometries the intersection is 0-dimensional (no collinear overlap).
+pub fn crosses(a: Geometry, b: Geometry) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    let da = geom_topo_dim(a)
+    let db = geom_topo_dim(b)
+    if da == 2 && db == 2 {
+        return false
+    }
+    if da == 0 && db == 0 {
+        return false
+    }
+    if !interiors_intersect(a, b) {
+        return false
+    }
+    match (a, b) {
+        (.LineString(la), .LineString(lb)) => {
+            let na = la.coords.len()
+            let nb = lb.coords.len()
+            for i in 0..(na - 1) {
+                let a0 = la.coords.at_2d_fast(i)
+                let a1 = la.coords.at_2d_fast(i + 1)
+                for j in 0..(nb - 1) {
+                    if segs_overlap_collinear(a0, a1, lb.coords.at_2d_fast(j), lb.coords.at_2d_fast(j + 1)) {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        (.LineString(la), .Polygon(pb)) => {
+            // Must have both an interior point inside `pb` AND a point strictly outside `pb`
+            let n = la.coords.len()
+            let has_vertex_out = for i in 0..n {
+                if locate_point_in_polygon(la.coords.at_2d_fast(i), pb) is .Exterior {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_vertex_out {
+                true
+            } else {
+                for i in 0..(n - 1) {
+                    let p0 = la.coords.at_2d_fast(i)
+                    let p1 = la.coords.at_2d_fast(i + 1)
+                    let mid = geo_core.Coord2D { x: 0.5 * (p0.x + p1.x), y: 0.5 * (p0.y + p1.y) }
+                    if locate_point_in_polygon(mid, pb) is .Exterior {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+        (.Polygon(_), .LineString(_)) => crosses(b, a)
+        _ => false
+    }
+}
+
+/// OGC Overlaps: `a` and `b` have the same dimension, interiors intersect, and neither covers the other.
+pub fn overlaps(a: Geometry, b: Geometry) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    if geom_topo_dim(a) != geom_topo_dim(b) {
+        return false
+    }
+    if !interiors_intersect(a, b) {
+        return false
+    }
+    if covers(a, b) || covers(b, a) {
+        return false
+    }
+    // For LineString/LineString, overlap requires 1D collinear overlap (not 0D crossing)
+    if a is .LineString(_) && b is .LineString(_) {
+        return !crosses(a, b)
+    }
+    true
+}

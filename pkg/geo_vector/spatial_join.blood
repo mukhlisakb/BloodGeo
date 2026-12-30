@@ -1,0 +1,138 @@
+namespace geo_vector
+
+// ============================================================================
+// Phase 5b: STR-Tree Accelerated Spatial Join, Nearest-Neighbor Join,
+// Attribute Join & Distance Matrix
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum JoinPredicate {
+    Intersects
+    Within
+    Contains
+    Covers
+    Touches
+    Crosses
+    Overlaps
+}
+
+priv fn eval_join_pred(pred: JoinPredicate, a: geo_geometry.Geometry, b: geo_geometry.Geometry) -> bool {
+    match pred {
+        .Intersects => geo_geometry.intersects(a, b)
+        .Within => geo_geometry.within(a, b)
+        .Contains => geo_geometry.contains(a, b)
+        .Covers => geo_geometry.covers(a, b)
+        .Touches => geo_geometry.touches(a, b)
+        .Crosses => geo_geometry.crosses(a, b)
+        .Overlaps => geo_geometry.overlaps(a, b)
+    }
+}
+
+/// STR-Tree accelerated spatial join returning `(left_index, right_index)` pairs satisfying `pred`.
+pub fn spatial_join(left: FeatureCollection, right: FeatureCollection, pred: JoinPredicate) -> Vec<(u64, u64)> {
+    let entries = Vec.with_capacity<geo_index.IndexEntry>(right.features.len())
+    for j in 0..right.features.len() {
+        if right.features[j].bbox is .Some(bb) {
+            entries.push(geo_index.IndexEntry { bounds: bb, id: j })
+        }
+    }
+    let tree = geo_index.StrTree.build(entries.view_of(), 16)
+    let out = Vec.new<(u64, u64)>()
+    let cands = Vec.new<u64>()
+
+    for i in 0..left.features.len() {
+        let .Some(lg) = left.features[i].geometry else { continue }
+        let .Some(lbb) = left.features[i].bbox else { continue }
+        cands.clear()
+        tree.search_bbox(lbb, mut cands)
+        cands.sort()
+        for k in 0..cands.len() {
+            let j = cands[k]
+            if right.features[j].geometry is .Some(rg) {
+                if eval_join_pred(pred, lg, rg) {
+                    out.push((i, j))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Nearest-neighbor spatial join returning `(left_index, nearest_right_index, distance)` tuples.
+pub fn nearest_join(left: FeatureCollection, right: FeatureCollection, max_dist: Option<f64>) -> Vec<(u64, u64, f64)> fails { geo_core.GeoError } {
+    let entries = Vec.with_capacity<geo_index.IndexEntry>(right.features.len())
+    for j in 0..right.features.len() {
+        if right.features[j].bbox is .Some(bb) {
+            entries.push(geo_index.IndexEntry { bounds: bb, id: j })
+        }
+    }
+    let tree = geo_index.StrTree.build(entries.view_of(), 16)
+    let out = Vec.new<(u64, u64, f64)>()
+
+    for i in 0..left.features.len() {
+        let .Some(lg) = left.features[i].geometry else { continue }
+        let .Some(lbb) = left.features[i].bbox else { continue }
+        // Probe top-16 bbox candidates around left bbox center, then compute exact geometry distances
+        let k_probe = std.num.min(16u64, entries.len())
+        if k_probe == 0 { continue }
+        let nbs = tree.nearest_k(lbb.center(), k_probe)
+        let best_j: Option<u64> = .None
+        let best_d = std.f64.INFINITY
+        for k in 0..nbs.len() {
+            let j = nbs[k].id
+            if right.features[j].geometry is .Some(rg) {
+                let d = geo_geometry.planar_distance(lg, rg)?
+                if d < best_d {
+                    best_d = d
+                    best_j = .Some(j)
+                }
+            }
+        }
+        if best_j is .Some(j) {
+            let ok = if max_dist is .Some(lim) { best_d <= lim } else { true }
+            if ok {
+                out.push((i, j, best_d))
+            }
+        }
+    }
+    out
+}
+
+/// Equi-join on typed feature attribute values returning `(left_index, right_index)` pairs.
+pub fn attribute_join(left: FeatureCollection, right: FeatureCollection, left_key: str, right_key: str) -> Vec<(u64, u64)> {
+    let out = Vec.new<(u64, u64)>()
+    for i in 0..left.features.len() {
+        let .Some(lv) = left.features[i].get_prop_cloned(left_key) else { continue }
+        if lv is .Null { continue }
+        for j in 0..right.features.len() {
+            if right.features[j].get_prop_cloned(right_key) is .Some(rv) {
+                if lv == rv {
+                    out.push((i, j))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Computes row-major planar distance matrix (`a.len() * b.len()`) between two feature collections.
+/// Pairs where either feature lacks a geometry yield `NaN`.
+pub fn distance_matrix(a: FeatureCollection, b: FeatureCollection) -> Vec<f64> fails { geo_core.GeoError } {
+    let na = a.features.len()
+    let nb = b.features.len()
+    let out = Vec.with_capacity<f64>(na * nb)
+    for i in 0..na {
+        for j in 0..nb {
+            if a.features[i].geometry is .Some(ga) && b.features[j].geometry is .Some(gb) {
+                if ga.is_empty() || gb.is_empty() {
+                    out.push(std.f64.NAN)
+                } else {
+                    out.push(geo_geometry.planar_distance(ga, gb)?)
+                }
+            } else {
+                out.push(std.f64.NAN)
+            }
+        }
+    }
+    out
+}

@@ -139,3 +139,107 @@ pub fn bench_transform_utm_10k(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+test "Phase 4b: TM, LCC 2SP, Albers (5070), LAEA (3035), Polar Stereo (3031/3413), EqC (4087) roundtrips" {
+    // General Transverse Mercator (arbitrary central meridian & latitude of origin)
+    let tm_p = TmercParams {
+        lon0_deg: -2.0, lat0_deg: 49.0, k0: 0.9996012717,
+        false_easting: 400000.0, false_northing: -100000.0, ellipsoid: geo_core.ELLIPSOID_WGS84,
+    }
+    let tm_en = tmerc_forward(-0.1276, 51.5072, tm_p)?
+    let tm_bk = tmerc_inverse(tm_en.x, tm_en.y, tm_p)?
+    assert (tm_bk.x - (-0.1276)).abs() < 1e-9 && (tm_bk.y - 51.5072).abs() < 1e-9
+
+    // Lambert Conformal Conic 2SP (US CONUS)
+    let lcc_p = Lcc2SpParams {
+        lon0_deg: -96.0, lat0_deg: 39.0, lat1_deg: 33.0, lat2_deg: 45.0,
+        false_easting: 0.0, false_northing: 0.0, ellipsoid: geo_core.ELLIPSOID_WGS84,
+    }
+    let lcc_en = lcc_forward(-74.006, 40.7128, lcc_p)?
+    let lcc_bk = lcc_inverse(lcc_en.x, lcc_en.y, lcc_p)?
+    assert (lcc_bk.x - (-74.006)).abs() < 1e-9 && (lcc_bk.y - 40.7128).abs() < 1e-9
+
+    // Albers Equal Area via EPSG:5070 Transformer
+    let tx_alb = Transformer.from_epsg(4326, 5070)?
+    let tx_alb_inv = Transformer.from_epsg(5070, 4326)?
+    let alb_en = tx_alb.transform_point(geo_core.Coord2D { x: -105.0, y: 40.0 })?
+    let alb_bk = tx_alb_inv.transform_point(alb_en)?
+    assert (alb_bk.x - (-105.0)).abs() < 1e-9 && (alb_bk.y - 40.0).abs() < 1e-9
+
+    // LAEA Europe via EPSG:3035 Transformer
+    let tx_laea = Transformer.from_epsg(4326, 3035)?
+    let tx_laea_inv = Transformer.from_epsg(3035, 4326)?
+    let laea_en = tx_laea.transform_point(geo_core.Coord2D { x: 13.405, y: 52.52 })?
+    let laea_bk = tx_laea_inv.transform_point(laea_en)?
+    assert (laea_bk.x - 13.405).abs() < 1e-8 && (laea_bk.y - 52.52).abs() < 1e-8
+
+    // Polar Stereographic Antarctic (3031) & Arctic (3413)
+    let tx_3031 = Transformer.from_epsg(4326, 3031)?
+    let tx_3031_inv = Transformer.from_epsg(3031, 4326)?
+    let p_ant = tx_3031.transform_point(geo_core.Coord2D { x: 166.6667, y: -77.8419 })?
+    let b_ant = tx_3031_inv.transform_point(p_ant)?
+    assert (b_ant.x - 166.6667).abs() < 1e-8 && (b_ant.y - (-77.8419)).abs() < 1e-8
+
+    let tx_3413 = Transformer.from_epsg(4326, 3413)?
+    let tx_3413_inv = Transformer.from_epsg(3413, 4326)?
+    let p_arc = tx_3413.transform_point(geo_core.Coord2D { x: -51.7216, y: 64.1814 })?
+    let b_arc = tx_3413_inv.transform_point(p_arc)?
+    assert (b_arc.x - (-51.7216)).abs() < 1e-8 && (b_arc.y - 64.1814).abs() < 1e-8
+
+    // World Equidistant Cylindrical (4087)
+    let tx_eqc = Transformer.from_epsg(4326, 4087)?
+    let tx_eqc_inv = Transformer.from_epsg(4087, 4326)?
+    let p_eqc = tx_eqc.transform_point(geo_core.Coord2D { x: 106.8456, y: -6.2088 })?
+    let b_eqc = tx_eqc_inv.transform_point(p_eqc)?
+    assert (b_eqc.x - 106.8456).abs() < 1e-11 && (b_eqc.y - (-6.2088)).abs() < 1e-11
+}
+
+test "Phase 4b: ECEF/Helmert datum shift, geodesic polygon area, antimeridian, WKT2 & PROJJSON parsers" {
+    // Geodetic <-> ECEF roundtrip
+    let ecef = geodetic_to_ecef(106.8456, -6.2088, 25.0, geo_core.ELLIPSOID_WGS84)?
+    let geo_bk = ecef_to_geodetic(ecef, geo_core.ELLIPSOID_WGS84)?
+    assert (geo_bk.x - 106.8456).abs() < 1e-10
+    assert (geo_bk.y - (-6.2088)).abs() < 1e-10
+    assert (geo_bk.z - 25.0).abs() < 1e-6
+
+    // Helmert 7-param identity preserves point
+    let moved = transform_datum_geodetic(
+        geo_core.Coord3D { x: 10.0, y: 50.0, z: 100.0 },
+        geo_core.ELLIPSOID_WGS84,
+        geo_core.ELLIPSOID_WGS84,
+        Helmert7.identity(),
+    )?
+    assert (moved.x - 10.0).abs() < 1e-10 && (moved.y - 50.0).abs() < 1e-10 && (moved.z - 100.0).abs() < 1e-5
+
+    // Geodesic area of 1x1 deg equatorial square (~12,308.78 km^2)
+    let sq: [geo_core.Coord2D; 4] = [
+        geo_core.Coord2D { x: 0.0, y: 0.0 },
+        geo_core.Coord2D { x: 1.0, y: 0.0 },
+        geo_core.Coord2D { x: 1.0, y: 1.0 },
+        geo_core.Coord2D { x: 0.0, y: 1.0 },
+    ]
+    let area_km2 = geodesic_ring_area_m2(sq, geo_core.ELLIPSOID_WGS84)? / 1e6
+    assert (area_km2 - 12308.78).abs() < 2.0
+
+    // Antimeridian check
+    assert crosses_antimeridian(179.0, -179.0)
+    assert !crosses_antimeridian(10.0, 20.0)
+    assert (normalize_lon_deg(190.0) - (-170.0)).abs() < 1e-12
+
+    // WKT2 parser
+    let wkt2 = "PROJCRS[\"WGS 84 / UTM zone 48S\",BASEGEOGCRS[\"WGS 84\",DATUM[\"World Geodetic System 1984\",ELLIPSOID[\"WGS 84\",6378137,298.257223563]]],ID[\"EPSG\",32748]]"
+    let c_wkt = parse_crs_wkt(wkt2)?
+    assert c_wkt.epsg_code() == .Some(32748)
+    assert c_wkt.kind == .Projected
+
+    // WKT1 parser
+    let wkt1 = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],AUTHORITY[\"EPSG\",\"4326\"]]"
+    let c_wkt1 = parse_crs_wkt(wkt1)?
+    assert c_wkt1.epsg_code() == .Some(4326)
+
+    // PROJJSON parser
+    let pj = "{\"type\":\"ProjectedCRS\",\"name\":\"WGS 84 / Pseudo-Mercator\",\"id\":{\"authority\":\"EPSG\",\"code\":3857}}"
+    let c_pj = parse_crs_projjson(pj)?
+    assert c_pj.epsg_code() == .Some(3857)
+    assert c_pj.kind == .Projected
+}

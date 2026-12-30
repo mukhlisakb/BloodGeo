@@ -1,10 +1,11 @@
 Package {
     name: "geo_vector"
-    version: "0.1.0"
+    version: "0.1.11"
     caps: []
     deps: [
         Dep { name: "geo_core" }
         Dep { name: "geo_geometry" }
+        Dep { name: "geo_index" }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

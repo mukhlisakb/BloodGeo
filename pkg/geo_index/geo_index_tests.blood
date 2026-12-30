@@ -190,3 +190,56 @@ pub fn bench_strtree_10k(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+test "Phase 5b: KdTree, QuadTree, Bvh, and Hilbert curve exact parity" {
+    let pts = Vec.with_capacity<PointEntry>(80)
+    let boxes = Vec.with_capacity<IndexEntry>(80)
+    let qt = QuadTree.new(geo_core.BBox { min_x: 0.0, min_y: 0.0, max_x: 100.0, max_y: 100.0 }, 6, 8)
+    for i in 0..80 {
+        let x = ((i * 19 + 3) % 90).to_f64() + 1.0
+        let y = ((i * 31 + 7) % 90).to_f64() + 1.0
+        pts.push(PointEntry { coord: geo_core.Coord2D { x, y }, id: i })
+        let ent = IndexEntry {
+            bounds: geo_core.BBox { min_x: x, min_y: y, max_x: x + 2.0, max_y: y + 2.0 }
+            id: i
+        }
+        boxes.push(ent)
+        qt.insert(ent)
+    }
+    let kd = KdTree.build(pts.view_of())
+    let bvh = Bvh.build(boxes.view_of(), 4)
+    let st = StrTree.build(boxes.view_of(), 8)
+    assert kd.len() == 80 && qt.len() == 80 && bvh.len() == 80
+
+    let q = geo_core.BBox { min_x: 20.0, min_y: 20.0, max_x: 60.0, max_y: 60.0 }
+    let st_hits = Vec.new<u64>()
+    let qt_hits = Vec.new<u64>()
+    let bvh_hits = Vec.new<u64>()
+    st.search_bbox(q, mut st_hits); st_hits.sort()
+    qt.search_bbox(q, mut qt_hits); qt_hits.sort()
+    bvh.search_bbox(q, mut bvh_hits); bvh_hits.sort()
+    assert qt_hits == st_hits
+    assert bvh_hits == st_hits
+
+    let kd_hits = Vec.new<u64>()
+    kd.search_bbox(q, mut kd_hits); kd_hits.sort()
+    let kd_exp = Vec.new<u64>()
+    for i in 0..80 { if q.contains_point(pts[i].coord) { kd_exp.push(pts[i].id) } }
+    kd_exp.sort()
+    assert kd_hits == kd_exp
+
+    let nn = kd.nearest_k(geo_core.Coord2D { x: 45.2, y: 55.8 }, 5)
+    assert nn.len() == 5
+    for k in 1..5 { assert nn[k].distance_sq >= nn[k - 1].distance_sq }
+
+    // Hilbert bijective roundtrip across order 4 (16x16 grid)
+    for y in 0..16 {
+        for x in 0..16 {
+            let d = hilbert_xy_to_d(4, x.to_u32(), y.to_u32())
+            let (rx, ry) = hilbert_d_to_xy(4, d)
+            assert rx == x.to_u32() && ry == y.to_u32()
+        }
+    }
+    let hsorted = hilbert_sort_entries(boxes.view_of())
+    assert hsorted.len() == 80
+}

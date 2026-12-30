@@ -1,0 +1,259 @@
+namespace geo_raster
+
+// ============================================================================
+// Phase 2b: Connected Component Labeling (Union-Find), Sieving & 3x3 Morphology
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum Connectivity {
+    Four
+    Eight
+}
+
+/// Result of connected-component labeling over a raster band (label 0 = background / NoData).
+pub struct ConnectedComponents {
+    pub width: u64
+    pub height: u64
+    pub labels: Vec<u32>
+    pub component_sizes: Vec<u64>
+    pub num_components: u32
+}
+
+priv fn uf_find(mut parent: Vec<u32>, x_in: u32) -> u32 {
+    let x = x_in
+    while parent[x.to_u64()] != x {
+        let p = parent[x.to_u64()]
+        parent[x.to_u64()] = parent[p.to_u64()]
+        x = p
+    }
+    x
+}
+
+priv fn uf_union(mut parent: Vec<u32>, a: u32, b: u32) -> u32 {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra == rb {
+        ra
+    } else if ra < rb {
+        parent[rb.to_u64()] = ra
+        ra
+    } else {
+        parent[ra.to_u64()] = rb
+        rb
+    }
+}
+
+/// Labels connected regions of equal valid pixel values (quantized to rounded `i64`).
+/// Invalid/NoData pixels receive label `0`. Valid components are numbered `1..=num_components`.
+pub fn connected_components(band: RasterBand, conn: Connectivity) -> ConnectedComponents fails { geo_core.GeoError } {
+    let w = band.width
+    let h = band.height
+    let n = band.pixel_count()
+    let valid = Vec.with_capacity<bool>(n)
+    let vals = Vec.with_capacity<i64>(n)
+    for i in 0..n {
+        if band.is_valid_at(i)? {
+            valid.push(true)
+            vals.push(std.f64.round(band.data.get_f64(i)?).to_i64())
+        } else {
+            valid.push(false)
+            vals.push(0)
+        }
+    }
+
+    let raw_labels = Vec.filled<u32>(n, 0)
+    let parent = Vec.with_capacity<u32>(1024)
+    parent.push(0) // index 0 = NoData sentinel
+
+    for r in 0..h {
+        for c in 0..w {
+            let idx = r * w + c
+            if !valid[idx] { continue }
+            let v = vals[idx]
+            let best: u32 = 0
+
+            // Left neighbor
+            if c > 0 {
+                let nb = idx - 1
+                if valid[nb] && vals[nb] == v {
+                    best = raw_labels[nb]
+                }
+            }
+            // Top neighbor
+            if r > 0 {
+                let nb = idx - w
+                if valid[nb] && vals[nb] == v {
+                    let nl = raw_labels[nb]
+                    best = if best == 0 { nl } else { uf_union(mut parent, best, nl) }
+                }
+            }
+            if conn is .Eight && r > 0 {
+                if c > 0 {
+                    let nb = idx - w - 1
+                    if valid[nb] && vals[nb] == v {
+                        let nl = raw_labels[nb]
+                        best = if best == 0 { nl } else { uf_union(mut parent, best, nl) }
+                    }
+                }
+                if c + 1 < w {
+                    let nb = idx - w + 1
+                    if valid[nb] && vals[nb] == v {
+                        let nl = raw_labels[nb]
+                        best = if best == 0 { nl } else { uf_union(mut parent, best, nl) }
+                    }
+                }
+            }
+            if best == 0 {
+                let new_id = parent.len().to_u32()
+                parent.push(new_id)
+                raw_labels[idx] = new_id
+            } else {
+                raw_labels[idx] = best
+            }
+        }
+    }
+
+    // Second pass: canonical contiguous relabeling 1..=num_components
+    let remap = Vec.filled<u32>(parent.len(), 0)
+    let next_comp: u32 = 0
+    let sizes = Vec.new<u64>()
+    sizes.push(0) // index 0 unused
+
+    for i in 0..n {
+        let rl = raw_labels[i]
+        if rl == 0 { continue }
+        let root = uf_find(mut parent, rl).to_u64()
+        let mapped = remap[root]
+        if mapped == 0 {
+            next_comp += 1
+            remap[root] = next_comp
+            sizes.push(1)
+            raw_labels[i] = next_comp
+        } else {
+            sizes[mapped.to_u64()] += 1
+            raw_labels[i] = mapped
+        }
+    }
+
+    ConnectedComponents {
+        width: w
+        height: h
+        labels: raw_labels
+        component_sizes: sizes
+        num_components: next_comp
+    }
+}
+
+/// GDAL-style raster sieving: removes connected components smaller than `min_pixels`
+/// by replacing them with the value of their largest valid neighboring component.
+pub fn sieve_band(band: RasterBand, min_pixels: u64, conn: Connectivity) -> RasterBand fails { geo_core.GeoError } {
+    if min_pixels <= 1 {
+        return band.clone()
+    }
+    let cc = connected_components(band, conn)?
+    let w = band.width
+    let h = band.height
+    let n = band.pixel_count()
+
+    let comp_val = Vec.filled<f64>(cc.num_components.to_u64() + 1, 0.0)
+    for i in 0..n {
+        let lb = cc.labels[i].to_u64()
+        if lb > 0 {
+            comp_val[lb] = band.data.get_f64(i)?
+        }
+    }
+
+    // For each small component, find its largest neighboring component
+    let replace_with = Vec.filled<u32>(cc.num_components.to_u64() + 1, 0)
+    let best_nb_size = Vec.filled<u64>(cc.num_components.to_u64() + 1, 0)
+    for r in 0..h {
+        for c in 0..w {
+            let idx = r * w + c
+            let lb = cc.labels[idx].to_u64()
+            if lb == 0 || cc.component_sizes[lb] >= min_pixels { continue }
+            let nbs: [Option<u64>; 4] = [
+                if c > 0 { .Some(idx - 1) } else { .None },
+                if c + 1 < w { .Some(idx + 1) } else { .None },
+                if r > 0 { .Some(idx - w) } else { .None },
+                if r + 1 < h { .Some(idx + w) } else { .None },
+            ]
+            for k in 0..4 {
+                if nbs[k] is .Some(nidx) {
+                    let nlb = cc.labels[nidx].to_u64()
+                    if nlb > 0 && nlb != lb && cc.component_sizes[nlb] > best_nb_size[lb] {
+                        best_nb_size[lb] = cc.component_sizes[nlb]
+                        replace_with[lb] = nlb.to_u32()
+                    }
+                }
+            }
+        }
+    }
+
+    let out_nd = if band.nodata.is_set() { band.nodata } else { geo_core.NoData.Float(-9999.0) }
+    let fill = nodata_fill_f32(out_nd)
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        let lb = cc.labels[i].to_u64()
+        if lb == 0 {
+            mask.set_valid(i, false)?
+            out.push(fill)
+        } else if cc.component_sizes[lb] < min_pixels && replace_with[lb] > 0 {
+            out.push(comp_val[replace_with[lb].to_u64()].to_f32())
+        } else {
+            out.push(band.data.get_f64(i)?.to_f32())
+        }
+    }
+    let res = RasterBand.from_f32(band.index, w, h, move out, out_nd)?
+    RasterBand { mask: .Some(mask), color_interp: band.color_interp, ..res }
+}
+
+priv fn morph_3x3(band: RasterBand, is_dilate: bool) -> RasterBand fails { geo_core.GeoError } {
+    let w = band.width
+    let h = band.height
+    let n = band.pixel_count()
+    let out_nd = if band.nodata.is_set() { band.nodata } else { geo_core.NoData.Float(-9999.0) }
+    let fill = nodata_fill_f32(out_nd)
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+
+    for r in 0..h {
+        let r0 = if r > 0 { r - 1 } else { 0 }
+        let r1 = std.num.min(h - 1, r + 1)
+        for c in 0..w {
+            let idx = r * w + c
+            if !band.is_valid_at(idx)? {
+                mask.set_valid(idx, false)?
+                out.push(fill)
+                continue
+            }
+            let c0 = if c > 0 { c - 1 } else { 0 }
+            let c1 = std.num.min(w - 1, c + 1)
+            let best = band.data.get_f64(idx)?
+            for rr in r0..=r1 {
+                for cc in c0..=c1 {
+                    if band.get_valid_f64(rr, cc)? is .Some(v) {
+                        if is_dilate {
+                            if v > best { best = v }
+                        } else {
+                            if v < best { best = v }
+                        }
+                    }
+                }
+            }
+            out.push(best.to_f32())
+        }
+    }
+    let res = RasterBand.from_f32(band.index, w, h, move out, out_nd)?
+    RasterBand { mask: .Some(mask), color_interp: band.color_interp, ..res }
+}
+
+/// 3×3 grayscale/binary morphological erosion (local minimum over valid 3×3 neighborhood).
+pub fn morph_erode_3x3(band: RasterBand) -> RasterBand fails { geo_core.GeoError } {
+    morph_3x3(band, false)?
+}
+
+/// 3×3 grayscale/binary morphological dilation (local maximum over valid 3×3 neighborhood).
+pub fn morph_dilate_3x3(band: RasterBand) -> RasterBand fails { geo_core.GeoError } {
+    morph_3x3(band, true)?
+}

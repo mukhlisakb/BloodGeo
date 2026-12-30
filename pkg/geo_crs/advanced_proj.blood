@@ -1,0 +1,590 @@
+namespace geo_crs
+
+// ============================================================================
+// Phase 4b: Advanced Native Ellipsoidal Projections
+// General Transverse Mercator, LCC 2SP, Albers Equal Area, LAEA, Polar Stereo,
+// and Equidistant Cylindrical (authoritative Snyder / EPSG GN 7-2 formulas).
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct TmercParams {
+    pub lon0_deg: f64
+    pub lat0_deg: f64
+    pub k0: f64
+    pub false_easting: f64
+    pub false_northing: f64
+    pub ellipsoid: geo_core.Ellipsoid
+}
+
+@derive(Copy, Eq, Show)
+pub struct Lcc2SpParams {
+    pub lon0_deg: f64
+    pub lat0_deg: f64
+    pub lat1_deg: f64
+    pub lat2_deg: f64
+    pub false_easting: f64
+    pub false_northing: f64
+    pub ellipsoid: geo_core.Ellipsoid
+}
+
+@derive(Copy, Eq, Show)
+pub struct AlbersParams {
+    pub lon0_deg: f64
+    pub lat0_deg: f64
+    pub lat1_deg: f64
+    pub lat2_deg: f64
+    pub false_easting: f64
+    pub false_northing: f64
+    pub ellipsoid: geo_core.Ellipsoid
+}
+
+@derive(Copy, Eq, Show)
+pub struct LaeaParams {
+    pub lon0_deg: f64
+    pub lat0_deg: f64
+    pub false_easting: f64
+    pub false_northing: f64
+    pub ellipsoid: geo_core.Ellipsoid
+}
+
+@derive(Copy, Eq, Show)
+pub struct PolarStereoParams {
+    pub lon0_deg: f64
+    pub lat_ts_deg: f64
+    pub northern: bool
+    pub false_easting: f64
+    pub false_northing: f64
+    pub ellipsoid: geo_core.Ellipsoid
+}
+
+@derive(Copy, Eq, Show)
+pub struct EqcParams {
+    pub lon0_deg: f64
+    pub lat_ts_deg: f64
+    pub false_easting: f64
+    pub false_northing: f64
+    pub ellipsoid: geo_core.Ellipsoid
+}
+
+/// Meridian arc length M(phi) from equator to geodetic latitude `phi` (radians).
+priv fn meridian_arc(phi: f64, ell: geo_core.Ellipsoid) -> f64 {
+    let f = ell.flattening()
+    let e2 = f * (2.0 - f)
+    let e4 = e2 * e2
+    let e6 = e4 * e2
+    let a = ell.semi_major_a
+    a * (
+        (1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0) * phi
+            - (3.0 * e2 / 8.0 + 3.0 * e4 / 32.0 + 45.0 * e6 / 1024.0) * std.f64.sin(2.0 * phi)
+            + (15.0 * e4 / 256.0 + 45.0 * e6 / 1024.0) * std.f64.sin(4.0 * phi)
+            - (35.0 * e6 / 3072.0) * std.f64.sin(6.0 * phi)
+    )
+}
+
+/// General ellipsoidal Transverse Mercator forward (Krüger 4th-order series).
+pub fn tmerc_forward(lon_deg: f64, lat_deg: f64, p: TmercParams) -> geo_core.Coord2D fails { CrsError } {
+    if !lon_deg.is_finite() || !lat_deg.is_finite() { fail .InvalidCoordinate }
+    if lat_deg < -89.999 || lat_deg > 89.999 { fail .DomainOutOfRange }
+    let f = p.ellipsoid.flattening()
+    let a = p.ellipsoid.semi_major_a
+    let n = f / (2.0 - f)
+    let n2 = n * n
+    let n3 = n2 * n
+    let n4 = n3 * n
+    let e_ecc = std.f64.sqrt(f * (2.0 - f))
+    let big_a = (a / (1.0 + n)) * (1.0 + n2 / 4.0 + n4 / 64.0)
+
+    let a1 = 0.5 * n - (2.0 / 3.0) * n2 + (5.0 / 16.0) * n3 + (41.0 / 180.0) * n4
+    let a2 = (13.0 / 48.0) * n2 - (3.0 / 5.0) * n3 + (557.0 / 1440.0) * n4
+    let a3 = (61.0 / 240.0) * n3 - (103.0 / 140.0) * n4
+    let a4 = (49561.0 / 161280.0) * n4
+
+    let m0 = meridian_arc(p.lat0_deg * DEG_TO_RAD, p.ellipsoid)
+    let phi = lat_deg * DEG_TO_RAD
+    let dlam = normalize_lon_deg(lon_deg - p.lon0_deg) * DEG_TO_RAD
+
+    let t = std.f64.sinh(atanh_f64(std.f64.sin(phi)) - e_ecc * atanh_f64(e_ecc * std.f64.sin(phi)))
+    let xi_p = std.f64.atan2(t, std.f64.cos(dlam))
+    let eta_p = atanh_f64(std.f64.sin(dlam) / std.f64.hypot(1.0, t))
+
+    let xi = xi_p
+        + a1 * std.f64.sin(2.0 * xi_p) * std.f64.cosh(2.0 * eta_p)
+        + a2 * std.f64.sin(4.0 * xi_p) * std.f64.cosh(4.0 * eta_p)
+        + a3 * std.f64.sin(6.0 * xi_p) * std.f64.cosh(6.0 * eta_p)
+        + a4 * std.f64.sin(8.0 * xi_p) * std.f64.cosh(8.0 * eta_p)
+
+    let eta = eta_p
+        + a1 * std.f64.cos(2.0 * xi_p) * std.f64.sinh(2.0 * eta_p)
+        + a2 * std.f64.cos(4.0 * xi_p) * std.f64.sinh(4.0 * eta_p)
+        + a3 * std.f64.cos(6.0 * xi_p) * std.f64.sinh(6.0 * eta_p)
+        + a4 * std.f64.cos(8.0 * xi_p) * std.f64.sinh(8.0 * eta_p)
+
+    geo_core.Coord2D {
+        x: p.false_easting + p.k0 * big_a * eta
+        y: p.false_northing + p.k0 * (big_a * xi - m0)
+    }
+}
+
+/// General ellipsoidal Transverse Mercator inverse (Krüger 4th-order series).
+pub fn tmerc_inverse(x: f64, y: f64, p: TmercParams) -> geo_core.Coord2D fails { CrsError } {
+    if !x.is_finite() || !y.is_finite() { fail .InvalidCoordinate }
+    let f = p.ellipsoid.flattening()
+    let a = p.ellipsoid.semi_major_a
+    let n = f / (2.0 - f)
+    let n2 = n * n
+    let n3 = n2 * n
+    let n4 = n3 * n
+    let big_a = (a / (1.0 + n)) * (1.0 + n2 / 4.0 + n4 / 64.0)
+
+    let b1 = 0.5 * n - (2.0 / 3.0) * n2 + (37.0 / 96.0) * n3 - (1.0 / 360.0) * n4
+    let b2 = (1.0 / 48.0) * n2 + (1.0 / 15.0) * n3 - (437.0 / 1440.0) * n4
+    let b3 = (17.0 / 480.0) * n3 - (37.0 / 840.0) * n4
+    let b4 = (4397.0 / 161280.0) * n4
+
+    let d1 = 2.0 * n - (2.0 / 3.0) * n2 - 2.0 * n3 + (116.0 / 45.0) * n4
+    let d2 = (7.0 / 3.0) * n2 - (8.0 / 5.0) * n3 - (227.0 / 45.0) * n4
+    let d3 = (56.0 / 15.0) * n3 - (136.0 / 35.0) * n4
+    let d4 = (4279.0 / 630.0) * n4
+
+    let m0 = meridian_arc(p.lat0_deg * DEG_TO_RAD, p.ellipsoid)
+    let xi = ((y - p.false_northing) / p.k0 + m0) / big_a
+    let eta = (x - p.false_easting) / (p.k0 * big_a)
+
+    let xi_p = xi
+        - b1 * std.f64.sin(2.0 * xi) * std.f64.cosh(2.0 * eta)
+        - b2 * std.f64.sin(4.0 * xi) * std.f64.cosh(4.0 * eta)
+        - b3 * std.f64.sin(6.0 * xi) * std.f64.cosh(6.0 * eta)
+        - b4 * std.f64.sin(8.0 * xi) * std.f64.cosh(8.0 * eta)
+
+    let eta_p = eta
+        - b1 * std.f64.cos(2.0 * xi) * std.f64.sinh(2.0 * eta)
+        - b2 * std.f64.cos(4.0 * xi) * std.f64.sinh(4.0 * eta)
+        - b3 * std.f64.cos(6.0 * xi) * std.f64.sinh(6.0 * eta)
+        - b4 * std.f64.cos(8.0 * xi) * std.f64.sinh(8.0 * eta)
+
+    let chi = std.f64.asin(std.f64.clamp(std.f64.sin(xi_p) / std.f64.cosh(eta_p), -1.0, 1.0))
+    let phi = chi
+        + d1 * std.f64.sin(2.0 * chi)
+        + d2 * std.f64.sin(4.0 * chi)
+        + d3 * std.f64.sin(6.0 * chi)
+        + d4 * std.f64.sin(8.0 * chi)
+
+    let dlam = std.f64.atan2(std.f64.sinh(eta_p), std.f64.cos(xi_p))
+    geo_core.Coord2D {
+        x: normalize_lon_deg(p.lon0_deg + dlam * RAD_TO_DEG)
+        y: phi * RAD_TO_DEG
+    }
+}
+
+// ============================================================================
+// Helper isometric / conformal & authalic functions for Conic / Azimuthal
+// ============================================================================
+
+priv fn tsfn_t(phi: f64, e: f64) -> f64 {
+    let sp = std.f64.sin(phi)
+    std.f64.tan(std.f64.PI * 0.25 - phi * 0.5) / std.f64.pow((1.0 - e * sp) / (1.0 + e * sp), e * 0.5)
+}
+
+priv fn msfn_m(phi: f64, e2: f64) -> f64 {
+    let sp = std.f64.sin(phi)
+    std.f64.cos(phi) / std.f64.sqrt(1.0 - e2 * sp * sp)
+}
+
+priv fn phi2_from_t(t: f64, e: f64) -> f64 fails { CrsError } {
+    let phi = std.f64.HALF_PI - 2.0 * std.f64.atan(t)
+    let ok = for _i in 0..32 {
+        let sp = std.f64.sin(phi)
+        let next = std.f64.HALF_PI - 2.0 * std.f64.atan(t * std.f64.pow((1.0 - e * sp) / (1.0 + e * sp), e * 0.5))
+        if (next - phi).abs() < 1e-13 {
+            phi = next
+            break true
+        }
+        phi = next
+    } else {
+        false
+    }
+    if !ok { fail .ConvergenceFailed }
+    phi
+}
+
+priv fn qsfn_q(phi: f64, e: f64, e2: f64) -> f64 {
+    let sp = std.f64.sin(phi)
+    if e < 1e-12 {
+        2.0 * sp
+    } else {
+        let esp = e * sp
+        (1.0 - e2) * (sp / (1.0 - esp * esp) - (1.0 / (2.0 * e)) * std.f64.ln((1.0 - esp) / (1.0 + esp)))
+    }
+}
+
+priv fn phi_from_authalic_q(q: f64, e: f64, e2: f64) -> f64 fails { CrsError } {
+    let qp = qsfn_q(std.f64.HALF_PI, e, e2)
+    let ratio = q / qp
+    if ratio.abs() >= 1.0 - 1e-14 {
+        return if q >= 0.0 { std.f64.HALF_PI } else { -std.f64.HALF_PI }
+    }
+    let phi = std.f64.asin(std.f64.clamp(q * 0.5, -1.0, 1.0))
+    if e < 1e-12 { return phi }
+    let ok = for _i in 0..32 {
+        let sp = std.f64.sin(phi)
+        let cp = std.f64.cos(phi)
+        if cp.abs() < 1e-14 { break true }
+        let one_m = 1.0 - e2 * sp * sp
+        let q_cur = qsfn_q(phi, e, e2)
+        let dphi = (one_m * one_m / (2.0 * cp)) * ((q - q_cur) / (1.0 - e2))
+        phi += dphi
+        if dphi.abs() < 1e-13 { break true }
+    } else {
+        false
+    }
+    if !ok { fail .ConvergenceFailed }
+    phi
+}
+
+// ============================================================================
+// Lambert Conformal Conic (2 Standard Parallels, Ellipsoidal)
+// ============================================================================
+
+pub fn lcc_forward(lon_deg: f64, lat_deg: f64, p: Lcc2SpParams) -> geo_core.Coord2D fails { CrsError } {
+    if !lon_deg.is_finite() || !lat_deg.is_finite() { fail .InvalidCoordinate }
+    if lat_deg <= -89.999 || lat_deg >= 89.999 { fail .DomainOutOfRange }
+    let f = p.ellipsoid.flattening()
+    let e2 = f * (2.0 - f)
+    let e = std.f64.sqrt(e2)
+    let a = p.ellipsoid.semi_major_a
+
+    let phi0 = p.lat0_deg * DEG_TO_RAD
+    let phi1 = p.lat1_deg * DEG_TO_RAD
+    let phi2 = p.lat2_deg * DEG_TO_RAD
+    let phi = lat_deg * DEG_TO_RAD
+    let dlam = normalize_lon_deg(lon_deg - p.lon0_deg) * DEG_TO_RAD
+
+    let m1 = msfn_m(phi1, e2)
+    let m2 = msfn_m(phi2, e2)
+    let t0 = tsfn_t(phi0, e)
+    let t1 = tsfn_t(phi1, e)
+    let t2 = tsfn_t(phi2, e)
+    let t = tsfn_t(phi, e)
+
+    let n = if (phi1 - phi2).abs() < 1e-12 {
+        std.f64.sin(phi1)
+    } else {
+        (std.f64.ln(m1) - std.f64.ln(m2)) / (std.f64.ln(t1) - std.f64.ln(t2))
+    }
+    let big_f = m1 / (n * std.f64.pow(t1, n))
+    let rho0 = a * big_f * std.f64.pow(t0, n)
+    let rho = a * big_f * std.f64.pow(t, n)
+    let theta = n * dlam
+
+    geo_core.Coord2D {
+        x: p.false_easting + rho * std.f64.sin(theta)
+        y: p.false_northing + rho0 - rho * std.f64.cos(theta)
+    }
+}
+
+pub fn lcc_inverse(x: f64, y: f64, p: Lcc2SpParams) -> geo_core.Coord2D fails { CrsError } {
+    if !x.is_finite() || !y.is_finite() { fail .InvalidCoordinate }
+    let f = p.ellipsoid.flattening()
+    let e2 = f * (2.0 - f)
+    let e = std.f64.sqrt(e2)
+    let a = p.ellipsoid.semi_major_a
+
+    let phi0 = p.lat0_deg * DEG_TO_RAD
+    let phi1 = p.lat1_deg * DEG_TO_RAD
+    let phi2 = p.lat2_deg * DEG_TO_RAD
+    let m1 = msfn_m(phi1, e2)
+    let m2 = msfn_m(phi2, e2)
+    let t0 = tsfn_t(phi0, e)
+    let t1 = tsfn_t(phi1, e)
+    let t2 = tsfn_t(phi2, e)
+
+    let n = if (phi1 - phi2).abs() < 1e-12 {
+        std.f64.sin(phi1)
+    } else {
+        (std.f64.ln(m1) - std.f64.ln(m2)) / (std.f64.ln(t1) - std.f64.ln(t2))
+    }
+    let big_f = m1 / (n * std.f64.pow(t1, n))
+    let rho0 = a * big_f * std.f64.pow(t0, n)
+
+    let dx = x - p.false_easting
+    let dy = rho0 - (y - p.false_northing)
+    let sign_n = if n >= 0.0 { 1.0 } else { -1.0 }
+    let rho = sign_n * std.f64.hypot(dx, dy)
+    let theta = std.f64.atan2(sign_n * dx, sign_n * dy)
+    let t = std.f64.pow(rho / (a * big_f), 1.0 / n)
+    let phi = phi2_from_t(t, e)?
+    let lon = normalize_lon_deg(p.lon0_deg + (theta / n) * RAD_TO_DEG)
+    geo_core.Coord2D { x: lon, y: phi * RAD_TO_DEG }
+}
+
+// ============================================================================
+// Albers Equal Area Conic (Ellipsoidal)
+// ============================================================================
+
+pub fn albers_forward(lon_deg: f64, lat_deg: f64, p: AlbersParams) -> geo_core.Coord2D fails { CrsError } {
+    if !lon_deg.is_finite() || !lat_deg.is_finite() { fail .InvalidCoordinate }
+    if lat_deg < -90.0 || lat_deg > 90.0 { fail .DomainOutOfRange }
+    let f = p.ellipsoid.flattening()
+    let e2 = f * (2.0 - f)
+    let e = std.f64.sqrt(e2)
+    let a = p.ellipsoid.semi_major_a
+
+    let phi0 = p.lat0_deg * DEG_TO_RAD
+    let phi1 = p.lat1_deg * DEG_TO_RAD
+    let phi2 = p.lat2_deg * DEG_TO_RAD
+    let phi = lat_deg * DEG_TO_RAD
+    let dlam = normalize_lon_deg(lon_deg - p.lon0_deg) * DEG_TO_RAD
+
+    let m1 = msfn_m(phi1, e2)
+    let m2 = msfn_m(phi2, e2)
+    let q0 = qsfn_q(phi0, e, e2)
+    let q1 = qsfn_q(phi1, e, e2)
+    let q2 = qsfn_q(phi2, e, e2)
+    let q = qsfn_q(phi, e, e2)
+
+    let n = if (phi1 - phi2).abs() < 1e-12 {
+        std.f64.sin(phi1)
+    } else {
+        (m1 * m1 - m2 * m2) / (q2 - q1)
+    }
+    let big_c = m1 * m1 + n * q1
+    let rho0 = (a / n) * std.f64.sqrt(std.f64.max(0.0, big_c - n * q0))
+    let rho = (a / n) * std.f64.sqrt(std.f64.max(0.0, big_c - n * q))
+    let theta = n * dlam
+
+    geo_core.Coord2D {
+        x: p.false_easting + rho * std.f64.sin(theta)
+        y: p.false_northing + rho0 - rho * std.f64.cos(theta)
+    }
+}
+
+pub fn albers_inverse(x: f64, y: f64, p: AlbersParams) -> geo_core.Coord2D fails { CrsError } {
+    if !x.is_finite() || !y.is_finite() { fail .InvalidCoordinate }
+    let f = p.ellipsoid.flattening()
+    let e2 = f * (2.0 - f)
+    let e = std.f64.sqrt(e2)
+    let a = p.ellipsoid.semi_major_a
+
+    let phi0 = p.lat0_deg * DEG_TO_RAD
+    let phi1 = p.lat1_deg * DEG_TO_RAD
+    let phi2 = p.lat2_deg * DEG_TO_RAD
+    let m1 = msfn_m(phi1, e2)
+    let m2 = msfn_m(phi2, e2)
+    let q0 = qsfn_q(phi0, e, e2)
+    let q1 = qsfn_q(phi1, e, e2)
+    let q2 = qsfn_q(phi2, e, e2)
+
+    let n = if (phi1 - phi2).abs() < 1e-12 {
+        std.f64.sin(phi1)
+    } else {
+        (m1 * m1 - m2 * m2) / (q2 - q1)
+    }
+    let big_c = m1 * m1 + n * q1
+    let rho0 = (a / n) * std.f64.sqrt(std.f64.max(0.0, big_c - n * q0))
+
+    let dx = x - p.false_easting
+    let dy = rho0 - (y - p.false_northing)
+    let sign_n = if n >= 0.0 { 1.0 } else { -1.0 }
+    let rho = std.f64.hypot(dx, dy)
+    let theta = std.f64.atan2(sign_n * dx, sign_n * dy)
+    let q = (big_c - (rho * rho * n * n) / (a * a)) / n
+    let phi = phi_from_authalic_q(q, e, e2)?
+    geo_core.Coord2D {
+        x: normalize_lon_deg(p.lon0_deg + (theta / n) * RAD_TO_DEG)
+        y: phi * RAD_TO_DEG
+    }
+}
+
+// ============================================================================
+// Lambert Azimuthal Equal Area (LAEA, Ellipsoidal — EPSG:3035 etc.)
+// ============================================================================
+
+pub fn laea_forward(lon_deg: f64, lat_deg: f64, p: LaeaParams) -> geo_core.Coord2D fails { CrsError } {
+    if !lon_deg.is_finite() || !lat_deg.is_finite() { fail .InvalidCoordinate }
+    if lat_deg < -90.0 || lat_deg > 90.0 { fail .DomainOutOfRange }
+    let f = p.ellipsoid.flattening()
+    let e2 = f * (2.0 - f)
+    let e = std.f64.sqrt(e2)
+    let a = p.ellipsoid.semi_major_a
+
+    let phi0 = p.lat0_deg * DEG_TO_RAD
+    let phi = lat_deg * DEG_TO_RAD
+    let dlam = normalize_lon_deg(lon_deg - p.lon0_deg) * DEG_TO_RAD
+
+    let qp = qsfn_q(std.f64.HALF_PI, e, e2)
+    let q = qsfn_q(phi, e, e2)
+    let q0 = qsfn_q(phi0, e, e2)
+    let rq = a * std.f64.sqrt(qp * 0.5)
+
+    // Polar cases
+    if (p.lat0_deg - 90.0).abs() < 1e-10 {
+        let rho = a * std.f64.sqrt(std.f64.max(0.0, qp - q))
+        return geo_core.Coord2D {
+            x: p.false_easting + rho * std.f64.sin(dlam)
+            y: p.false_northing - rho * std.f64.cos(dlam)
+        }
+    }
+    if (p.lat0_deg + 90.0).abs() < 1e-10 {
+        let rho = a * std.f64.sqrt(std.f64.max(0.0, qp + q))
+        return geo_core.Coord2D {
+            x: p.false_easting + rho * std.f64.sin(dlam)
+            y: p.false_northing + rho * std.f64.cos(dlam)
+        }
+    }
+
+    let beta = std.f64.asin(std.f64.clamp(q / qp, -1.0, 1.0))
+    let beta0 = std.f64.asin(std.f64.clamp(q0 / qp, -1.0, 1.0))
+    let (sb, cb) = std.f64.sin_cos(beta)
+    let (sb0, cb0) = std.f64.sin_cos(beta0)
+    let (sdl, cdl) = std.f64.sin_cos(dlam)
+    let denom = 1.0 + sb0 * sb + cb0 * cb * cdl
+    if denom <= 1e-14 { fail .DomainOutOfRange }
+    let big_b = rq * std.f64.sqrt(2.0 / denom)
+    let big_d = (a * msfn_m(phi0, e2)) / (rq * cb0)
+
+    geo_core.Coord2D {
+        x: p.false_easting + big_b * big_d * cb * sdl
+        y: p.false_northing + (big_b / big_d) * (cb0 * sb - sb0 * cb * cdl)
+    }
+}
+
+pub fn laea_inverse(x: f64, y: f64, p: LaeaParams) -> geo_core.Coord2D fails { CrsError } {
+    if !x.is_finite() || !y.is_finite() { fail .InvalidCoordinate }
+    let f = p.ellipsoid.flattening()
+    let e2 = f * (2.0 - f)
+    let e = std.f64.sqrt(e2)
+    let a = p.ellipsoid.semi_major_a
+
+    let phi0 = p.lat0_deg * DEG_TO_RAD
+    let qp = qsfn_q(std.f64.HALF_PI, e, e2)
+    let q0 = qsfn_q(phi0, e, e2)
+    let rq = a * std.f64.sqrt(qp * 0.5)
+
+    let dx = x - p.false_easting
+    let dy = y - p.false_northing
+
+    if (p.lat0_deg - 90.0).abs() < 1e-10 {
+        let rho = std.f64.hypot(dx, dy)
+        let q = qp - (rho * rho) / (a * a)
+        let phi = phi_from_authalic_q(q, e, e2)?
+        let lon = if rho == 0.0 { p.lon0_deg } else { normalize_lon_deg(p.lon0_deg + std.f64.atan2(dx, -dy) * RAD_TO_DEG) }
+        return geo_core.Coord2D { x: lon, y: phi * RAD_TO_DEG }
+    }
+    if (p.lat0_deg + 90.0).abs() < 1e-10 {
+        let rho = std.f64.hypot(dx, dy)
+        let q = (rho * rho) / (a * a) - qp
+        let phi = phi_from_authalic_q(q, e, e2)?
+        let lon = if rho == 0.0 { p.lon0_deg } else { normalize_lon_deg(p.lon0_deg + std.f64.atan2(dx, dy) * RAD_TO_DEG) }
+        return geo_core.Coord2D { x: lon, y: phi * RAD_TO_DEG }
+    }
+
+    let beta0 = std.f64.asin(std.f64.clamp(q0 / qp, -1.0, 1.0))
+    let (sb0, cb0) = std.f64.sin_cos(beta0)
+    let big_d = (a * msfn_m(phi0, e2)) / (rq * cb0)
+    let sx = dx / big_d
+    let sy = big_d * dy
+    let rho = std.f64.hypot(sx, sy)
+    if rho < 1e-14 {
+        return geo_core.Coord2D { x: p.lon0_deg, y: p.lat0_deg }
+    }
+    let ce = 2.0 * std.f64.asin(std.f64.clamp(rho / (2.0 * rq), -1.0, 1.0))
+    let (sce, cce) = std.f64.sin_cos(ce)
+    let q = qp * (cce * sb0 + (sy * sce * cb0) / rho)
+    let phi = phi_from_authalic_q(q, e, e2)?
+    let dlam = std.f64.atan2(dx * sce, big_d * rho * cb0 * cce - big_d * big_d * dy * sb0 * sce)
+    geo_core.Coord2D {
+        x: normalize_lon_deg(p.lon0_deg + dlam * RAD_TO_DEG)
+        y: phi * RAD_TO_DEG
+    }
+}
+
+// ============================================================================
+// Polar Stereographic (Ellipsoidal, Standard Parallel lat_ts — EPSG:3031/3413)
+// ============================================================================
+
+pub fn polar_stereo_forward(lon_deg: f64, lat_deg: f64, p: PolarStereoParams) -> geo_core.Coord2D fails { CrsError } {
+    if !lon_deg.is_finite() || !lat_deg.is_finite() { fail .InvalidCoordinate }
+    if lat_deg < -90.0 || lat_deg > 90.0 { fail .DomainOutOfRange }
+    let f = p.ellipsoid.flattening()
+    let e2 = f * (2.0 - f)
+    let e = std.f64.sqrt(e2)
+    let a = p.ellipsoid.semi_major_a
+
+    let sign = if p.northern { 1.0 } else { -1.0 }
+    let phi = sign * lat_deg * DEG_TO_RAD
+    let phi_c = p.lat_ts_deg.abs() * DEG_TO_RAD
+    let dlam = sign * normalize_lon_deg(lon_deg - p.lon0_deg) * DEG_TO_RAD
+
+    let t = tsfn_t(phi, e)
+    let rho = if (phi_c - std.f64.HALF_PI).abs() < 1e-12 {
+        let k0 = 1.0
+        2.0 * a * k0 * t / std.f64.sqrt(std.f64.pow(1.0 + e, 1.0 + e) * std.f64.pow(1.0 - e, 1.0 - e))
+    } else {
+        let mc = msfn_m(phi_c, e2)
+        let tc = tsfn_t(phi_c, e)
+        a * mc * t / tc
+    }
+    geo_core.Coord2D {
+        x: p.false_easting + sign * rho * std.f64.sin(dlam)
+        y: p.false_northing - sign * rho * std.f64.cos(dlam)
+    }
+}
+
+pub fn polar_stereo_inverse(x: f64, y: f64, p: PolarStereoParams) -> geo_core.Coord2D fails { CrsError } {
+    if !x.is_finite() || !y.is_finite() { fail .InvalidCoordinate }
+    let f = p.ellipsoid.flattening()
+    let e2 = f * (2.0 - f)
+    let e = std.f64.sqrt(e2)
+    let a = p.ellipsoid.semi_major_a
+
+    let sign = if p.northern { 1.0 } else { -1.0 }
+    let dx = sign * (x - p.false_easting)
+    let dy = sign * (y - p.false_northing)
+    let rho = std.f64.hypot(dx, dy)
+    if rho < 1e-14 {
+        return geo_core.Coord2D { x: p.lon0_deg, y: sign * 90.0 }
+    }
+    let phi_c = p.lat_ts_deg.abs() * DEG_TO_RAD
+    let t = if (phi_c - std.f64.HALF_PI).abs() < 1e-12 {
+        rho * std.f64.sqrt(std.f64.pow(1.0 + e, 1.0 + e) * std.f64.pow(1.0 - e, 1.0 - e)) / (2.0 * a)
+    } else {
+        let mc = msfn_m(phi_c, e2)
+        let tc = tsfn_t(phi_c, e)
+        rho * tc / (a * mc)
+    }
+    let phi = sign * phi2_from_t(t, e)?
+    let dlam = sign * std.f64.atan2(dx, -dy)
+    geo_core.Coord2D {
+        x: normalize_lon_deg(p.lon0_deg + dlam * RAD_TO_DEG)
+        y: phi * RAD_TO_DEG
+    }
+}
+
+// ============================================================================
+// Equidistant Cylindrical / Plate Carrée (EPSG:4087)
+// ============================================================================
+
+pub fn eqc_forward(lon_deg: f64, lat_deg: f64, p: EqcParams) -> geo_core.Coord2D fails { CrsError } {
+    if !lon_deg.is_finite() || !lat_deg.is_finite() { fail .InvalidCoordinate }
+    if lat_deg < -90.0 || lat_deg > 90.0 { fail .DomainOutOfRange }
+    let a = p.ellipsoid.semi_major_a
+    let cos_ts = std.f64.cos(p.lat_ts_deg * DEG_TO_RAD)
+    let dlam = normalize_lon_deg(lon_deg - p.lon0_deg) * DEG_TO_RAD
+    geo_core.Coord2D {
+        x: p.false_easting + a * dlam * cos_ts
+        y: p.false_northing + a * (lat_deg * DEG_TO_RAD)
+    }
+}
+
+pub fn eqc_inverse(x: f64, y: f64, p: EqcParams) -> geo_core.Coord2D fails { CrsError } {
+    if !x.is_finite() || !y.is_finite() { fail .InvalidCoordinate }
+    let a = p.ellipsoid.semi_major_a
+    let cos_ts = std.f64.cos(p.lat_ts_deg * DEG_TO_RAD)
+    if cos_ts.abs() < 1e-12 { fail .DomainOutOfRange }
+    let dlam = (x - p.false_easting) / (a * cos_ts)
+    let phi = (y - p.false_northing) / a
+    geo_core.Coord2D {
+        x: normalize_lon_deg(p.lon0_deg + dlam * RAD_TO_DEG)
+        y: phi * RAD_TO_DEG
+    }
+}

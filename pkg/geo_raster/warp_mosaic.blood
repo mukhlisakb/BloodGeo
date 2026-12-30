@@ -1,0 +1,215 @@
+namespace geo_raster
+
+// ============================================================================
+// Phase 2b: Raster Warping (CRS Reprojection), Mosaicking & Overview Pyramids
+// Pure `caps: []` using `geo_crs.Transformer`.
+// ============================================================================
+
+/// Reprojects a multiband `Raster` into `dst_crs` onto an explicit target grid.
+pub fn warp_raster(
+    src: Raster,
+    move dst_crs: geo_core.Crs,
+    dst_width: u64,
+    dst_height: u64,
+    dst_transform: geo_core.AffineTransform,
+    method: ResampleMethod,
+) -> Raster fails { geo_core.GeoError, geo_crs.CrsError } {
+    if dst_width == 0 || dst_height == 0 {
+        fail geo_core.GeoError.InvalidDimensions
+    }
+    // Inverse mapping: destination world -> source world -> source pixel
+    let inv_tx = geo_crs.Transformer.new(dst_crs, src.crs)?
+    let src_inv = src.transform.invert()?
+    let total = geo_numeric.checked_mul_u64(dst_width, dst_height)?
+
+    // Precompute source pixel coordinates once for all bands
+    let src_us = Vec.with_capacity<f64>(total)
+    let src_vs = Vec.with_capacity<f64>(total)
+    let coord_ok = Vec.with_capacity<bool>(total)
+    for r in 0..dst_height {
+        for c in 0..dst_width {
+            let dw = dst_transform.pixel_center_to_world(c, r)
+            match (try inv_tx.transform_point(dw)) {
+                .Ok(sw) => {
+                    let sp = src_inv.pixel_to_world(sw.x, sw.y)
+                    src_us.push(sp.x)
+                    src_vs.push(sp.y)
+                    coord_ok.push(true)
+                }
+                .Err(_) => {
+                    src_us.push(-1.0)
+                    src_vs.push(-1.0)
+                    coord_ok.push(false)
+                }
+            }
+        }
+    }
+
+    let out_bands = Vec.with_capacity<RasterBand>(src.bands.len())
+    for b_idx in 0..src.bands.len() {
+        let band = src.bands[b_idx]
+        let out_nd = if band.nodata.is_set() { band.nodata } else { geo_core.NoData.Float(-9999.0) }
+        let fill = nodata_fill_f32(out_nd)
+        let out = Vec.with_capacity<f32>(total)
+        let mask = geo_core.ValidityMask.all_valid(total)
+        for i in 0..total {
+            if !coord_ok[i] {
+                mask.set_valid(i, false)?
+                out.push(fill)
+            } else if sample_band_at(band, src_us[i], src_vs[i], method)? is .Some(v) {
+                out.push(v.to_f32())
+            } else {
+                mask.set_valid(i, false)?
+                out.push(fill)
+            }
+        }
+        let nb = RasterBand.from_f32(band.index, dst_width, dst_height, move out, out_nd)?
+        out_bands.push(RasterBand { mask: .Some(mask), color_interp: band.color_interp, ..nb })
+    }
+
+    Raster {
+        width: dst_width
+        height: dst_height
+        transform: dst_transform
+        crs: dst_crs
+        bands: out_bands
+        metadata: src.metadata.clone()
+    }
+}
+
+/// Automatically computes target bounds via densified CRS bbox transformation and warps `src`.
+pub fn warp_raster_auto(
+    src: Raster,
+    move dst_crs: geo_core.Crs,
+    pixel_size_x: f64,
+    pixel_size_y: f64,
+    method: ResampleMethod,
+) -> Raster fails { geo_core.GeoError, geo_crs.CrsError } {
+    if !pixel_size_x.is_finite() || !pixel_size_y.is_finite() || pixel_size_x <= 0.0 || pixel_size_y <= 0.0 {
+        fail geo_core.GeoError.InvalidArgument
+    }
+    let fwd_tx = geo_crs.Transformer.new(src.crs, dst_crs)?
+    let src_bb = src.bounds()?
+    let dst_bb = fwd_tx.transform_bbox(src_bb, 32)?
+    let dst_w = std.num.max(1u64, std.f64.ceil(dst_bb.width() / pixel_size_x).to_u64())
+    let dst_h = std.num.max(1u64, std.f64.ceil(dst_bb.height() / pixel_size_y).to_u64())
+    let dst_gt = geo_core.AffineTransform.north_up(dst_bb.min_x, dst_bb.max_y, pixel_size_x, pixel_size_y)?
+    warp_raster(src, move dst_crs, dst_w, dst_h, dst_gt, method)?
+}
+
+/// Pixel compositing rule for overlapping rasters in `mosaic_rasters`.
+@derive(Copy, Eq, Show)
+pub enum MosaicRule {
+    First
+    Last
+    Mean
+    Min
+    Max
+}
+
+/// Mosaics multiple same-CRS rasters into one unified north-up raster using the first raster's pixel size.
+pub fn mosaic_rasters(rasters: [Raster], rule: MosaicRule) -> Raster fails { geo_core.GeoError } {
+    if rasters.is_empty() {
+        fail .InvalidArgument
+    }
+    let n_bands = rasters[0].bands.len()
+    let px_x = rasters[0].transform.a.abs()
+    let px_y = rasters[0].transform.e.abs()
+    if px_x <= 0.0 || px_y <= 0.0 {
+        fail .SingularTransform
+    }
+
+    let union_bb = rasters[0].bounds()?
+    for i in 1..rasters.len() {
+        if !geo_core.Crs.is_compatible(rasters[0].crs, rasters[i].crs) {
+            fail .CrsMismatch
+        }
+        if rasters[i].bands.len() != n_bands {
+            fail .GridMismatch
+        }
+        union_bb = geo_core.BBox.union(union_bb, rasters[i].bounds()?)
+    }
+
+    let out_w = std.num.max(1u64, std.f64.ceil(union_bb.width() / px_x).to_u64())
+    let out_h = std.num.max(1u64, std.f64.ceil(union_bb.height() / px_y).to_u64())
+    let out_gt = geo_core.AffineTransform.north_up(union_bb.min_x, union_bb.max_y, px_x, px_y)?
+    let total = geo_numeric.checked_mul_u64(out_w, out_h)?
+
+    let inv_gts = Vec.with_capacity<geo_core.AffineTransform>(rasters.len())
+    for i in 0..rasters.len() {
+        inv_gts.push(rasters[i].transform.invert()?)
+    }
+
+    let out_bands = Vec.with_capacity<RasterBand>(n_bands)
+    for b_idx in 0..n_bands {
+        let out_nd = if rasters[0].bands[b_idx].nodata.is_set() {
+            rasters[0].bands[b_idx].nodata
+        } else {
+            geo_core.NoData.Float(-9999.0)
+        }
+        let fill = nodata_fill_f32(out_nd)
+        let out = Vec.with_capacity<f32>(total)
+        let mask = geo_core.ValidityMask.all_valid(total)
+
+        let idx: u64 = 0
+        for r in 0..out_h {
+            for c in 0..out_w {
+                let w_pt = out_gt.pixel_center_to_world(c, r)
+                let has_val = false
+                let acc: f64 = 0.0
+                let count: u64 = 0
+                for k in 0..rasters.len() {
+                    let sp = inv_gts[k].pixel_to_world(w_pt.x, w_pt.y)
+                    if sample_nearest(rasters[k].bands[b_idx], sp.x, sp.y)? is .Some(v) {
+                        if !has_val {
+                            has_val = true
+                            acc = v
+                            count = 1
+                            if rule is .First { break }
+                        } else {
+                            match rule {
+                                .First => break
+                                .Last => { acc = v }
+                                .Mean => { acc += v; count += 1 }
+                                .Min => { if v < acc { acc = v } }
+                                .Max => { if v > acc { acc = v } }
+                            }
+                        }
+                    }
+                }
+                if !has_val {
+                    mask.set_valid(idx, false)?
+                    out.push(fill)
+                } else {
+                    let final_v = if rule is .Mean { acc / count.to_f64() } else { acc }
+                    out.push(final_v.to_f32())
+                }
+                idx += 1
+            }
+        }
+        let nb = RasterBand.from_f32((b_idx + 1).to_u32(), out_w, out_h, move out, out_nd)?
+        out_bands.push(RasterBand { mask: .Some(mask), color_interp: rasters[0].bands[b_idx].color_interp, ..nb })
+    }
+
+    Raster {
+        width: out_w
+        height: out_h
+        transform: out_gt
+        crs: rasters[0].crs.clone()
+        bands: out_bands
+        metadata: rasters[0].metadata.clone()
+    }
+}
+
+/// Builds downsampled raster overview pyramid levels (e.g., `factors = [2, 4, 8]`).
+pub fn build_overviews(r: Raster, factors: [u32], method: ResampleMethod) -> Vec<Raster> fails { geo_core.GeoError } {
+    let out = Vec.with_capacity<Raster>(factors.len())
+    for i in 0..factors.len() {
+        let f = factors[i].to_u64()
+        if f < 2 { fail .InvalidArgument }
+        let ow = std.num.max(1u64, (r.width + f - 1) / f)
+        let oh = std.num.max(1u64, (r.height + f - 1) / f)
+        out.push(resample_raster(r, ow, oh, method)?)
+    }
+    out
+}

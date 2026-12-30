@@ -1,0 +1,216 @@
+namespace geo_raster
+
+// ============================================================================
+// Phase 5b: Raster <-> Vector Bridge
+// Zonal Statistics, Polygon Rasterization & Raster Polygonization
+// ============================================================================
+
+/// Zonal summary statistics for one polygon zone over a raster band.
+@derive(Copy, Eq, Show)
+pub struct ZonalStatRow {
+    pub zone_index: u64
+    pub count: u64
+    pub nodata_count: u64
+    pub min: f64
+    pub max: f64
+    pub sum: f64
+    pub mean: f64
+    pub std_pop: f64
+}
+
+priv fn poly_pixel_window(poly: geo_geometry.Polygon, inv_gt: geo_core.AffineTransform, width: u64, height: u64) -> Option<(u64, u64, u64, u64)> {
+    let .Some(bb) = poly.exterior.coords.bbox() else { return .None }
+    let c0 = inv_gt.pixel_to_world(bb.min_x, bb.min_y)
+    let c1 = inv_gt.pixel_to_world(bb.max_x, bb.min_y)
+    let c2 = inv_gt.pixel_to_world(bb.max_x, bb.max_y)
+    let c3 = inv_gt.pixel_to_world(bb.min_x, bb.max_y)
+    let min_c = std.f64.min(std.f64.min(c0.x, c1.x), std.f64.min(c2.x, c3.x))
+    let max_c = std.f64.max(std.f64.max(c0.x, c1.x), std.f64.max(c2.x, c3.x))
+    let min_r = std.f64.min(std.f64.min(c0.y, c1.y), std.f64.min(c2.y, c3.y))
+    let max_r = std.f64.max(std.f64.max(c0.y, c1.y), std.f64.max(c2.y, c3.y))
+    let col0 = std.f64.max(0.0, std.f64.floor(min_c)).to_u64()
+    let row0 = std.f64.max(0.0, std.f64.floor(min_r)).to_u64()
+    let col1 = std.num.min(width, std.f64.max(0.0, std.f64.ceil(max_c)).to_u64())
+    let row1 = std.num.min(height, std.f64.max(0.0, std.f64.ceil(max_r)).to_u64())
+    if col0 >= col1 || row0 >= row1 { .None } else { .Some((col0, row0, col1, row1)) }
+}
+
+/// Computes exact pixel-center-in-polygon zonal statistics for each polygon in `zones`.
+pub fn zonal_stats(
+    band: RasterBand,
+    transform: geo_core.AffineTransform,
+    zones: [geo_geometry.Polygon],
+) -> Vec<ZonalStatRow> fails { geo_core.GeoError } {
+    let inv_gt = transform.invert()?
+    let out = Vec.with_capacity<ZonalStatRow>(zones.len())
+    for z in 0..zones.len() {
+        let poly = zones[z]
+        let acc = geo_numeric.StatsAccumulator.new()
+        if poly_pixel_window(poly, inv_gt, band.width, band.height) is .Some((c0, r0, c1, r1)) {
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    let pt = transform.pixel_center_to_world(c, r)
+                    if geo_geometry.point_in_polygon(pt, poly) {
+                        if band.get_valid_f64(r, c)? is .Some(v) {
+                            acc.push(v)
+                        } else {
+                            acc.push_nodata()
+                        }
+                    }
+                }
+            }
+        }
+        let row = match acc.finalize() {
+            .Some(st) => ZonalStatRow {
+                zone_index: z, count: st.count, nodata_count: st.nodata_count,
+                min: st.min, max: st.max, sum: st.sum, mean: st.mean, std_pop: st.std_pop,
+            }
+            .None => ZonalStatRow {
+                zone_index: z, count: 0, nodata_count: acc.nodata_count,
+                min: 0.0, max: 0.0, sum: 0.0, mean: 0.0, std_pop: 0.0,
+            }
+        }
+        out.push(move row)
+    }
+    out
+}
+
+/// Burns polygons into a `Float32` `RasterBand` (pixel-center-in-polygon rule; later polygons overwrite earlier ones).
+pub fn rasterize_polygons(
+    polygons: [geo_geometry.Polygon],
+    burn_values: [f64],
+    width: u64,
+    height: u64,
+    transform: geo_core.AffineTransform,
+    nodata: geo_core.NoData,
+) -> RasterBand fails { geo_core.GeoError } {
+    if polygons.len() != burn_values.len() {
+        fail .InvalidArgument
+    }
+    if width == 0 || height == 0 {
+        fail .InvalidDimensions
+    }
+    let inv_gt = transform.invert()?
+    let total = geo_numeric.checked_mul_u64(width, height)?
+    let fill = nodata_fill_f32(nodata)
+    let data = Vec.filled<f32>(total, fill)
+    let mask = geo_core.ValidityMask.all_invalid(total)
+
+    for p_idx in 0..polygons.len() {
+        let poly = polygons[p_idx]
+        let bval = burn_values[p_idx].to_f32()
+        if poly_pixel_window(poly, inv_gt, width, height) is .Some((c0, r0, c1, r1)) {
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    let pt = transform.pixel_center_to_world(c, r)
+                    if geo_geometry.point_in_polygon(pt, poly) {
+                        let idx = r * width + c
+                        data[idx] = bval
+                        mask.set_valid(idx, true)?
+                    }
+                }
+            }
+        }
+    }
+    let res = RasterBand.from_f32(1, width, height, move data, nodata)?
+    RasterBand { mask: .Some(mask), ..res }
+}
+
+/// Polygonizes connected raster regions into exact `(pixel_value, Polygon)` pairs by tracing pixel-boundary loops.
+pub fn polygonize_band(
+    band: RasterBand,
+    transform: geo_core.AffineTransform,
+    conn: Connectivity,
+) -> Vec<(f64, geo_geometry.Polygon)> fails { geo_core.GeoError } {
+    let cc = connected_components(band, conn)?
+    let w = band.width
+    let h = band.height
+    let num_c = cc.num_components.to_u64()
+    if num_c == 0 { return [] }
+
+    let comp_val = Vec.filled<f64>(num_c + 1, 0.0)
+    for i in 0..band.pixel_count() {
+        let lb = cc.labels[i].to_u64()
+        if lb > 0 { comp_val[lb] = band.data.get_f64(i)? }
+    }
+
+    let out = Vec.with_capacity<(f64, geo_geometry.Polygon)>(num_c)
+    // For each component, collect directed boundary pixel edges (in integer pixel-corner grid)
+    // with component interior on the RIGHT in row-down coords -> CCW in north-up world coords!
+    for comp_id in 1..=num_c {
+        let edges = Vec.new<((u64, u64), (u64, u64))>()
+        for r in 0..h {
+            for c in 0..w {
+                if cc.labels[r * w + c].to_u64() != comp_id { continue }
+                // Top edge: (c, r) -> (c+1, r) if top neighbor != comp_id
+                if r == 0 || cc.labels[(r - 1) * w + c].to_u64() != comp_id {
+                    edges.push(((c, r), (c + 1, r)))
+                }
+                // Right edge: (c+1, r) -> (c+1, r+1)
+                if c + 1 == w || cc.labels[r * w + (c + 1)].to_u64() != comp_id {
+                    edges.push(((c + 1, r), (c + 1, r + 1)))
+                }
+                // Bottom edge: (c+1, r+1) -> (c, r+1)
+                if r + 1 == h || cc.labels[(r + 1) * w + c].to_u64() != comp_id {
+                    edges.push(((c + 1, r + 1), (c, r + 1)))
+                }
+                // Left edge: (c, r+1) -> (c, r)
+                if c == 0 || cc.labels[r * w + (c - 1)].to_u64() != comp_id {
+                    edges.push(((c, r + 1), (c, r)))
+                }
+            }
+        }
+        if edges.is_empty() { continue }
+        let used = Vec.filled<bool>(edges.len(), false)
+        let rings = Vec.new<geo_geometry.LinearRing>()
+
+        for si in 0..edges.len() {
+            if used[si] { continue }
+            let pts = Vec.new<geo_core.Coord2D>()
+            let cur = si
+            let start_v = edges[si].0
+            let closed = false
+            for _step in 0..(edges.len() + 2) {
+                used[cur] = true
+                let (u, v) = edges[cur]
+                pts.push(transform.pixel_to_world(u.0.to_f64(), u.1.to_f64()))
+                if v.0 == start_v.0 && v.1 == start_v.1 && pts.len() >= 3 {
+                    closed = true
+                    break
+                }
+                let nxt_opt: Option<u64> = for j in 0..edges.len() {
+                    if !used[j] && edges[j].0.0 == v.0 && edges[j].0.1 == v.1 {
+                        break .Some(j)
+                    }
+                } else {
+                    .None
+                }
+                let .Some(nxt) = nxt_opt else { break }
+                cur = nxt
+            }
+            if closed && pts.len() >= 3 {
+                rings.push(geo_geometry.LinearRing.from_2d_auto_close(pts.view_of())?)
+            }
+        }
+
+        if !rings.is_empty() {
+            // Largest ring by area is exterior; remaining rings are interior holes
+            let best_i: u64 = 0
+            let best_a = geo_geometry.planar_area(.Polygon(geo_geometry.Polygon.new(rings[0].clone(), [])))
+            for i in 1..rings.len() {
+                let a = geo_geometry.planar_area(.Polygon(geo_geometry.Polygon.new(rings[i].clone(), [])))
+                if a > best_a {
+                    best_a = a
+                    best_i = i
+                }
+            }
+            let holes = Vec.new<geo_geometry.LinearRing>()
+            for i in 0..rings.len() {
+                if i != best_i { holes.push(rings[i].clone()) }
+            }
+            let poly = geo_geometry.orient_polygon(geo_geometry.Polygon.new(rings[best_i].clone(), move holes), true)
+            out.push((comp_val[comp_id], move poly))
+        }
+    }
+    out
+}

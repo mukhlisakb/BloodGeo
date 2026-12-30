@@ -99,3 +99,78 @@ test "property: NDVI is strictly bounded in [-1, 1] for non-negative reflectance
         true
     }
 }
+
+test "Phase 6b: MSAVI2, GNDVI, NDMI, NBR2, NDSI, NDRE, QA masks, temporal composite, CVA, SAM, Z-score & MMU polygons" {
+    let nd = geo_core.NoData.Float(-9999.0)
+    let green = geo_raster.RasterBand.from_f32(1, 2, 2, [0.10f32, 0.30f32, 0.12f32, 0.08f32], nd)?
+    let red = geo_raster.RasterBand.from_f32(2, 2, 2, [0.05f32, 0.10f32, 0.20f32, 0.04f32], nd)?
+    let red_edge = geo_raster.RasterBand.from_f32(3, 2, 2, [0.20f32, 0.18f32, 0.25f32, 0.15f32], nd)?
+    let nir = geo_raster.RasterBand.from_f32(4, 2, 2, [0.55f32, 0.20f32, 0.40f32, 0.50f32], nd)?
+    let swir1 = geo_raster.RasterBand.from_f32(5, 2, 2, [0.20f32, 0.10f32, 0.35f32, 0.15f32], nd)?
+    let swir2 = geo_raster.RasterBand.from_f32(6, 2, 2, [0.10f32, 0.05f32, 0.25f32, 0.08f32], nd)?
+
+    let b_msavi = msavi2(nir, red)?
+    assert b_msavi.get_f64(0, 0)? > 0.5 && b_msavi.get_f64(0, 0)? < 1.0
+    assert (gndvi(nir, green)?.get_f64(0, 0)? - (0.45 / 0.65)).abs() < 1e-5
+    assert (ndmi(nir, swir1)?.get_f64(0, 0)? - (0.35 / 0.75)).abs() < 1e-5
+    assert (nbr2(swir1, swir2)?.get_f64(0, 0)? - (0.10 / 0.30)).abs() < 1e-5
+    assert (ndsi(green, swir1)?.get_f64(0, 1)? - (0.20 / 0.40)).abs() < 1e-5
+    assert (ndre(nir, red_edge)?.get_f64(0, 0)? - (0.35 / 0.75)).abs() < 1e-5
+
+    // Sentinel-2 reflectance scaling & SCL cloud mask
+    let raw_dn = geo_raster.RasterBand.from_f32(1, 2, 2, [5000.0f32, 1000.0f32, 15000.0f32, 2000.0f32], nd)?
+    let refl = scale_reflectance(raw_dn, 1e-4, 0.0, true)?
+    assert (refl.get_f64(0, 0)? - 0.5).abs() < 1e-5 && (refl.get_f64(1, 0)? - 1.0).abs() < 1e-5
+
+    let scl = geo_raster.RasterBand.from_f32(1, 2, 2, [4.0f32, 9.0f32, 3.0f32, 6.0f32], .None)?
+    let m_s2 = sentinel2_scl_cloud_mask(scl)?
+    assert m_s2.is_valid(0)? && !m_s2.is_valid(1)? && !m_s2.is_valid(2)? && m_s2.is_valid(3)?
+
+    let qa = geo_raster.RasterBand.from_f32(1, 2, 2, [64.0f32, 8.0f32, 16.0f32, 0.0f32], .None)?
+    let m_ls = landsat_qa_cloud_mask(qa)?
+    assert m_ls.is_valid(0)? && !m_ls.is_valid(1)? && !m_ls.is_valid(2)? && m_ls.is_valid(3)?
+
+    // Temporal median composite
+    let t1 = geo_raster.RasterBand.from_f32(1, 2, 2, [0.1f32, -9999.0f32, 0.5f32, 0.2f32], nd)?
+    let t2 = geo_raster.RasterBand.from_f32(1, 2, 2, [0.3f32, 0.4f32, 0.6f32, 0.8f32], nd)?
+    let t3 = geo_raster.RasterBand.from_f32(1, 2, 2, [0.9f32, 0.6f32, 0.7f32, 0.5f32], nd)?
+    let comp = temporal_composite([t1, t2, t3], .Median)?
+    assert (comp.get_f64(0, 0)? - 0.3).abs() < 1e-5
+    assert (comp.get_f64(0, 1)? - 0.5).abs() < 1e-5
+
+    // CVA & SAM on 2-band rasters
+    let gt = geo_core.AffineTransform.north_up(0.0, 20.0, 10.0, 10.0)?
+    let ra = geo_raster.Raster.new(2, 2, gt, geo_core.Crs.web_mercator(), [
+        geo_raster.RasterBand.from_f32(1, 2, 2, [1.0f32, 1.0f32, 1.0f32, 1.0f32], nd)?,
+        geo_raster.RasterBand.from_f32(2, 2, 2, [0.0f32, 0.0f32, 0.0f32, 0.0f32], nd)?,
+    ])?
+    let rb = geo_raster.Raster.new(2, 2, gt, geo_core.Crs.web_mercator(), [
+        geo_raster.RasterBand.from_f32(1, 2, 2, [4.0f32, 0.0f32, 1.0f32, 1.0f32], nd)?,
+        geo_raster.RasterBand.from_f32(2, 2, 2, [4.0f32, 1.0f32, 0.0f32, 0.0f32], nd)?,
+    ])?
+    let cva = change_vector_analysis(ra, rb)?
+    assert (cva.magnitude.bands[0].get_f64(0, 0)? - 5.0).abs() < 1e-5
+    let sam = spectral_angle_mapper(ra, rb)?
+    assert (sam.bands[0].get_f64(0, 1)? - std.f64.HALF_PI).abs() < 1e-4
+    assert sam.bands[0].get_f64(1, 0)?.abs() < 1e-4
+
+    // Z-score anomaly
+    let zb = zscore_anomaly(geo_raster.RasterBand.from_f32(1, 2, 2, [10.0f32, 10.0f32, 10.0f32, 30.0f32], nd)?)?
+    assert zb.get_f64(1, 1)? > 1.5
+
+    // MMU change polygon extraction (2x2 block of CHANGE_INCREASE=3 inside 4x4 stable=2)
+    let cls_data: Vec<u8> = [
+        2, 2, 2, 2,
+        2, 3, 3, 2,
+        2, 3, 3, 2,
+        2, 2, 2, 2,
+    ]
+    let cls_r = geo_raster.Raster.single_band(
+        geo_core.AffineTransform.north_up(0.0, 40.0, 10.0, 10.0)?,
+        geo_core.Crs.web_mercator(),
+        geo_raster.RasterBand.new(1, 4, 4, .U8(move cls_data), .UInt(0))?,
+    )?
+    let polys = extract_change_polygons(cls_r, 3)?
+    assert polys.len() == 1 && polys[0].0 == CHANGE_INCREASE
+    assert (geo_geometry.planar_area(.Polygon(polys[0].1.clone())) - 400.0).abs() < 1e-6
+}

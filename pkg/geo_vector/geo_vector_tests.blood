@@ -30,3 +30,36 @@ test "Feature properties, FeatureCollection bbox aggregation, and spatial filter
     let ihits = fc.filter_intersects_indices(qpoly)
     assert ihits == [1]
 }
+
+test "Phase 5b: spatial_join, nearest_join, attribute_join, and distance_matrix" {
+    let pts = FeatureCollection.new(geo_core.Crs.web_mercator())
+    let f0 = Feature.new(.Some(geo_geometry.Geometry.point(5.0, 5.0)?))
+    f0.set_prop("code", .Str("A"))
+    let f1 = Feature.new(.Some(geo_geometry.Geometry.point(25.0, 5.0)?))
+    f1.set_prop("code", .Str("B"))
+    pts.push(move f0)
+    pts.push(move f1)
+
+    let polys = FeatureCollection.new(geo_core.Crs.web_mercator())
+    let p0 = Feature.new(.Some(geo_geometry.Geometry.polygon_2d([
+        geo_core.Coord2D { x: 0.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 10.0 },
+        geo_core.Coord2D { x: 0.0, y: 10.0 },
+    ], [])?))
+    p0.set_prop("zone", .Str("A"))
+    polys.push(move p0)
+
+    let sj = spatial_join(pts, polys, .Within)
+    assert sj.len() == 1 && sj[0].0 == 0 && sj[0].1 == 0
+
+    let nj = nearest_join(pts, polys, .None)?
+    assert nj.len() == 2
+    assert nj[0].2 == 0.0 && (nj[1].2 - 15.0).abs() < 1e-9
+
+    let aj = attribute_join(pts, polys, "code", "zone")
+    assert aj.len() == 1 && aj[0].0 == 0 && aj[0].1 == 0
+
+    let dm = distance_matrix(pts, polys)?
+    assert dm.len() == 2 && dm[0] == 0.0 && (dm[1] - 15.0).abs() < 1e-9
+}

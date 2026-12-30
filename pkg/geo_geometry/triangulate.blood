@@ -1,0 +1,143 @@
+namespace geo_geometry
+
+// ============================================================================
+// Phase 3b: Bowyer-Watson Delaunay Triangulation & Clipped Voronoi Diagram
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Triangle2D {
+    pub a: geo_core.Coord2D
+    pub b: geo_core.Coord2D
+    pub c: geo_core.Coord2D
+}
+
+/// Returns true iff point `p` lies strictly inside the circumcircle of CCW triangle `(a, b, c)`.
+priv fn in_circumcircle(a: geo_core.Coord2D, b: geo_core.Coord2D, c: geo_core.Coord2D, p: geo_core.Coord2D) -> bool {
+    let ax = a.x - p.x
+    let ay = a.y - p.y
+    let bx = b.x - p.x
+    let by = b.y - p.y
+    let cx = c.x - p.x
+    let cy = c.y - p.y
+    let det = (ax * ax + ay * ay) * (bx * cy - cx * by)
+        - (bx * bx + by * by) * (ax * cy - cx * ay)
+        + (cx * cx + cy * cy) * (ax * by - bx * ay)
+    det > 1e-12
+}
+
+@derive(Copy)
+priv struct TriIdx {
+    i: u64
+    j: u64
+    k: u64
+}
+
+/// Computes the 2D Delaunay triangulation of `pts` via incremental Bowyer-Watson.
+pub fn delaunay_triangulate(pts: [geo_core.Coord2D]) -> Vec<Triangle2D> fails { geo_core.GeoError } {
+    if pts.len() < 3 {
+        return []
+    }
+    let .Some(bb) = geo_core.BBox.from_coords(pts)? else { return [] }
+    let span = std.f64.max(1.0, std.f64.max(bb.width(), bb.height()))
+    let mid_x = 0.5 * (bb.min_x + bb.max_x)
+    let mid_y = 0.5 * (bb.min_y + bb.max_y)
+
+    // Append 3 super-triangle vertices at indices n, n+1, n+2
+    let n = pts.len()
+    let all = Vec.with_capacity<geo_core.Coord2D>(n + 3)
+    for i in 0..n { all.push(pts[i]) }
+    all.push(geo_core.Coord2D { x: mid_x - 20.0 * span, y: mid_y - 10.0 * span })
+    all.push(geo_core.Coord2D { x: mid_x + 20.0 * span, y: mid_y - 10.0 * span })
+    all.push(geo_core.Coord2D { x: mid_x, y: mid_y + 20.0 * span })
+
+    let tris = Vec.with_capacity<TriIdx>(n * 2 + 4)
+    tris.push(TriIdx { i: n, j: n + 1, k: n + 2 })
+
+    for p_idx in 0..n {
+        let p = all[p_idx]
+        let bad = Vec.filled<bool>(tris.len(), false)
+        let poly_edges = Vec.new<(u64, u64)>()
+
+        for t_idx in 0..tris.len() {
+            let tri = tris[t_idx]
+            if in_circumcircle(all[tri.i], all[tri.j], all[tri.k], p) {
+                bad[t_idx] = true
+                poly_edges.push((tri.i, tri.j))
+                poly_edges.push((tri.j, tri.k))
+                poly_edges.push((tri.k, tri.i))
+            }
+        }
+
+        // Remove bad triangles
+        let kept = Vec.with_capacity<TriIdx>(tris.len())
+        for t_idx in 0..tris.len() {
+            if !bad[t_idx] { kept.push(tris[t_idx]) }
+        }
+        tris = kept
+
+        // Keep boundary edges (those not shared in reverse by another bad triangle)
+        for e_idx in 0..poly_edges.len() {
+            let (u, v) = poly_edges[e_idx]
+            let shared = for other in 0..poly_edges.len() {
+                if other != e_idx && poly_edges[other].0 == v && poly_edges[other].1 == u {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !shared {
+                let ori = orient2d(all[u], all[v], p)
+                if ori > 0 {
+                    tris.push(TriIdx { i: u, j: v, k: p_idx })
+                } else if ori < 0 {
+                    tris.push(TriIdx { i: v, j: u, k: p_idx })
+                }
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<Triangle2D>(tris.len())
+    for t_idx in 0..tris.len() {
+        let tri = tris[t_idx]
+        if tri.i < n && tri.j < n && tri.k < n {
+            out.push(Triangle2D { a: all[tri.i], b: all[tri.j], c: all[tri.k] })
+        }
+    }
+    out
+}
+
+/// Computes exact clipped Voronoi polygon cells for `sites` bounded by `clip_bb`
+/// using exact half-plane perpendicular bisector clipping.
+pub fn voronoi_cells(sites: [geo_core.Coord2D], clip_bb: geo_core.BBox) -> Vec<Polygon> fails { geo_core.GeoError } {
+    let n = sites.len()
+    let out = Vec.with_capacity<Polygon>(n)
+    for i in 0..n {
+        let si = sites[i]
+        let cell: Vec<geo_core.Coord2D> = [
+            geo_core.Coord2D { x: clip_bb.min_x, y: clip_bb.min_y },
+            geo_core.Coord2D { x: clip_bb.max_x, y: clip_bb.min_y },
+            geo_core.Coord2D { x: clip_bb.max_x, y: clip_bb.max_y },
+            geo_core.Coord2D { x: clip_bb.min_x, y: clip_bb.max_y },
+        ]
+        for j in 0..n {
+            if i == j { continue }
+            let sj = sites[j]
+            let dx = sj.x - si.x
+            let dy = sj.y - si.y
+            if dx * dx + dy * dy <= 1e-24 { continue }
+            let mid = geo_core.Coord2D { x: 0.5 * (si.x + sj.x), y: 0.5 * (si.y + sj.y) }
+            // Directed bisector edge (ea -> eb) whose LEFT side contains `si`:
+            // vector (dy, -dx) points so left-normal (-(-dx), dy) = (-dx, -dy) points toward `si`!
+            let ea = mid
+            let eb = geo_core.Coord2D { x: mid.x + dy, y: mid.y - dx }
+            cell = clip_ring_halfplane(cell.view_of(), ea, eb)
+            if cell.len() < 3 { break }
+        }
+        if cell.len() >= 3 {
+            out.push(Polygon.new(LinearRing.from_2d_auto_close(cell.view_of())?, []))
+        } else {
+            out.push(Polygon.empty(.XY))
+        }
+    }
+    out
+}

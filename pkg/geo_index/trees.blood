@@ -1,0 +1,411 @@
+namespace geo_index
+
+// ============================================================================
+// Phase 5b: 2D KD-Tree, QuadTree, BVH & Hilbert Space-Filling Curve
+// All stored in flat contiguous Vec arenas with iterative traversal.
+// ============================================================================
+
+/// 2D point entry for `KdTree`.
+@derive(Copy, Eq, Show)
+pub struct PointEntry {
+    pub coord: geo_core.Coord2D
+    pub id: u64
+}
+
+priv struct KdNode {
+    point: PointEntry
+    axis: u8 // 0 = X, 1 = Y
+    left: i32 // -1 if none
+    right: i32 // -1 if none
+    bounds: geo_core.BBox
+}
+
+/// Static flat-arena 2D KD-Tree supporting iterative range search and exact best-first k-NN.
+pub struct KdTree {
+    priv nodes: Vec<KdNode>
+    priv root: i32
+}
+
+priv fn cmp_pt_axis(a: PointEntry, b: PointEntry, axis: u8) -> Ordering {
+    let va = if axis == 0 { a.coord.x } else { a.coord.y }
+    let vb = if axis == 0 { b.coord.x } else { b.coord.y }
+    if va < vb { .Less } else if va > vb { .Greater } else { a.id.cmp(b.id) }
+}
+
+priv fn kd_build_rec(mut pts: Vec<PointEntry>, start: u64, end: u64, depth: u32, mut nodes: Vec<KdNode>) -> i32 {
+    if start >= end { return -1 }
+    let axis: u8 = (depth & 1).to_u8()
+    let len = end - start
+    // Copy slice, sort by axis, write back
+    let slice = Vec.with_capacity<PointEntry>(len)
+    let min_x = pts[start].coord.x
+    let min_y = pts[start].coord.y
+    let max_x = min_x
+    let max_y = min_y
+    for i in start..end {
+        let p = pts[i]
+        if p.coord.x < min_x { min_x = p.coord.x }
+        if p.coord.y < min_y { min_y = p.coord.y }
+        if p.coord.x > max_x { max_x = p.coord.x }
+        if p.coord.y > max_y { max_y = p.coord.y }
+        slice.push(p)
+    }
+    slice.sort_by { a, b => cmp_pt_axis(a, b, axis) }
+    for i in 0..len { pts[start + i] = slice[i] }
+
+    let mid = start + len / 2
+    let idx = nodes.len().to_i32()
+    let bb = geo_core.BBox { min_x, min_y, max_x, max_y }
+    nodes.push(KdNode { point: pts[mid], axis, left: -1, right: -1, bounds: bb })
+    let l = kd_build_rec(mut pts, start, mid, depth + 1, mut nodes)
+    let r = kd_build_rec(mut pts, mid + 1, end, depth + 1, mut nodes)
+    nodes[idx.to_u64()].left = l
+    nodes[idx.to_u64()].right = r
+    idx
+}
+
+pub fn KdTree.build(items: [PointEntry]) -> KdTree {
+    if items.is_empty() {
+        return KdTree { nodes: [], root: -1 }
+    }
+    let pts = items.to_vec()
+    let nodes = Vec.with_capacity<KdNode>(items.len())
+    let root = kd_build_rec(mut pts, 0, pts.len(), 0, mut nodes)
+    KdTree { nodes, root }
+}
+
+pub fn KdTree.len(t: KdTree) -> u64 { t.nodes.len() }
+
+pub fn KdTree.search_bbox(t: KdTree, query: geo_core.BBox, mut out_ids: Vec<u64>) {
+    if t.root < 0 { return }
+    let stack = Vec.with_capacity<i32>(64)
+    stack.push(t.root)
+    while (try stack.pop()).ok() is .Some(ni) {
+        let u = ni.to_u64()
+        if !t.nodes[u].bounds.intersects(query) { continue }
+        if query.contains_point(t.nodes[u].point.coord) {
+            out_ids.push(t.nodes[u].point.id)
+        }
+        if t.nodes[u].left >= 0 { stack.push(t.nodes[u].left) }
+        if t.nodes[u].right >= 0 { stack.push(t.nodes[u].right) }
+    }
+}
+
+pub fn KdTree.nearest_k(t: KdTree, p: geo_core.Coord2D, k: u64) -> Vec<Neighbor> {
+    let out = Vec.with_capacity<Neighbor>(k)
+    if k == 0 || t.root < 0 { return out }
+    let pq = Vec.with_capacity<HeapItem>(64)
+    let rd = bbox_point_dist_sq(p, t.nodes[t.root.to_u64()].bounds)
+    heap_push(mut pq, HeapItem { dist_sq: rd, is_entry: false, index: t.root.to_u32(), tie_id: 0 })
+
+    while out.len() < k {
+        let .Some(cur) = heap_pop(mut pq) else { break }
+        if cur.is_entry {
+            out.push(Neighbor { id: cur.tie_id, distance_sq: cur.dist_sq })
+        } else {
+            let u = cur.index.to_u64()
+            let dx = t.nodes[u].point.coord.x - p.x
+            let dy = t.nodes[u].point.coord.y - p.y
+            heap_push(mut pq, HeapItem { dist_sq: dx * dx + dy * dy, is_entry: true, index: cur.index, tie_id: t.nodes[u].point.id })
+            let l_idx = t.nodes[u].left
+            if l_idx >= 0 {
+                let d = bbox_point_dist_sq(p, t.nodes[l_idx.to_u64()].bounds)
+                heap_push(mut pq, HeapItem { dist_sq: d, is_entry: false, index: l_idx.to_u32(), tie_id: l_idx.to_u64() })
+            }
+            let r_idx = t.nodes[u].right
+            if r_idx >= 0 {
+                let d = bbox_point_dist_sq(p, t.nodes[r_idx.to_u64()].bounds)
+                heap_push(mut pq, HeapItem { dist_sq: d, is_entry: false, index: r_idx.to_u32(), tie_id: r_idx.to_u64() })
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// QuadTree (Flat Arena Adaptive 4-Way Subdivision)
+// ============================================================================
+
+priv struct QuadNode {
+    bounds: geo_core.BBox
+    depth: u32
+    is_leaf: bool
+    items: Vec<IndexEntry>
+    /// 4 children [SW, SE, NW, NE] or -1 if unallocated
+    children: [i32; 4]
+}
+
+pub struct QuadTree {
+    priv nodes: Vec<QuadNode>
+    priv max_items: u64
+    priv max_depth: u32
+    priv count: u64
+}
+
+pub fn QuadTree.new(world_bounds: geo_core.BBox, max_items: u64 = 16, max_depth: u32 = 12) -> QuadTree {
+    let nodes = Vec.with_capacity<QuadNode>(32)
+    nodes.push(QuadNode {
+        bounds: world_bounds
+        depth: 0
+        is_leaf: true
+        items: Vec.new<IndexEntry>()
+        children: [-1, -1, -1, -1]
+    })
+    QuadTree {
+        nodes
+        max_items: std.num.max(2u64, max_items)
+        max_depth: std.num.max(1u32, max_depth)
+        count: 0
+    }
+}
+
+pub fn QuadTree.len(q: QuadTree) -> u64 { q.count }
+
+priv fn quad_child_bounds(b: geo_core.BBox, q: u64) -> geo_core.BBox {
+    let mx = 0.5 * (b.min_x + b.max_x)
+    let my = 0.5 * (b.min_y + b.max_y)
+    if q == 0 {
+        geo_core.BBox { min_x: b.min_x, min_y: b.min_y, max_x: mx, max_y: my }
+    } else if q == 1 {
+        geo_core.BBox { min_x: mx, min_y: b.min_y, max_x: b.max_x, max_y: my }
+    } else if q == 2 {
+        geo_core.BBox { min_x: b.min_x, min_y: my, max_x: mx, max_y: b.max_y }
+    } else {
+        geo_core.BBox { min_x: mx, min_y: my, max_x: b.max_x, max_y: b.max_y }
+    }
+}
+
+priv fn quad_pick_strict_child(parent: geo_core.BBox, item: geo_core.BBox) -> Option<u64> {
+    for q in 0..4 {
+        if quad_child_bounds(parent, q).contains_bbox(item) {
+            return .Some(q)
+        }
+    }
+    .None
+}
+
+pub fn QuadTree.insert(mut qt: QuadTree, entry: IndexEntry) {
+    qt.count += 1
+    let cur: u64 = 0
+    while true {
+        if qt.nodes[cur].is_leaf {
+            qt.nodes[cur].items.push(entry)
+            if qt.nodes[cur].items.len() > qt.max_items && qt.nodes[cur].depth < qt.max_depth {
+                // Split leaf into 4 children
+                let parent_bb = qt.nodes[cur].bounds
+                let child_depth = qt.nodes[cur].depth + 1
+                let cids: [i32; 4] = [-1, -1, -1, -1]
+                for q in 0..4 {
+                    let cid = qt.nodes.len().to_i32()
+                    cids[q] = cid
+                    qt.nodes.push(QuadNode {
+                        bounds: quad_child_bounds(parent_bb, q)
+                        depth: child_depth
+                        is_leaf: true
+                        items: Vec.new<IndexEntry>()
+                        children: [-1, -1, -1, -1]
+                    })
+                }
+                qt.nodes[cur].is_leaf = false
+                qt.nodes[cur].children = cids
+                // Re-home items that strictly fit a single quadrant; straddlers remain at `cur`
+                let old_items = qt.nodes[cur].items.clone()
+                qt.nodes[cur].items.clear()
+                for i in 0..old_items.len() {
+                    let it = old_items[i]
+                    if quad_pick_strict_child(parent_bb, it.bounds) is .Some(q) {
+                        qt.nodes[cids[q].to_u64()].items.push(it)
+                    } else {
+                        qt.nodes[cur].items.push(it)
+                    }
+                }
+            }
+            return
+        } else {
+            if quad_pick_strict_child(qt.nodes[cur].bounds, entry.bounds) is .Some(q) {
+                cur = qt.nodes[cur].children[q].to_u64()
+            } else {
+                qt.nodes[cur].items.push(entry)
+                return
+            }
+        }
+    }
+}
+
+pub fn QuadTree.search_bbox(qt: QuadTree, query: geo_core.BBox, mut out_ids: Vec<u64>) {
+    let stack = Vec.with_capacity<u64>(64)
+    stack.push(0)
+    while (try stack.pop()).ok() is .Some(ni) {
+        if !qt.nodes[ni].bounds.intersects(query) { continue }
+        for i in 0..qt.nodes[ni].items.len() {
+            if qt.nodes[ni].items[i].bounds.intersects(query) {
+                out_ids.push(qt.nodes[ni].items[i].id)
+            }
+        }
+        if !qt.nodes[ni].is_leaf {
+            for q in 0..4 {
+                let cid = qt.nodes[ni].children[q]
+                if cid >= 0 { stack.push(cid.to_u64()) }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Bounding Volume Hierarchy (Binary Top-Down Longest-Axis Median Split)
+// ============================================================================
+
+@derive(Copy)
+priv struct BvhNode {
+    bounds: geo_core.BBox
+    is_leaf: bool
+    /// Leaf: [start, end) in entries. Internal: left = start, right = end.
+    a: u32
+    b: u32
+}
+
+pub struct Bvh {
+    priv entries: Vec<IndexEntry>
+    priv nodes: Vec<BvhNode>
+    priv root: Option<u32>
+}
+
+priv fn bvh_build_rec(mut entries: Vec<IndexEntry>, start: u64, end: u64, leaf_cap: u64, mut nodes: Vec<BvhNode>) -> u32 {
+    let bb = entries[start].bounds
+    for i in (start + 1)..end { bb = geo_core.BBox.union(bb, entries[i].bounds) }
+    let n = end - start
+    if n <= leaf_cap {
+        let id = nodes.len().to_u32()
+        nodes.push(BvhNode { bounds: bb, is_leaf: true, a: start.to_u32(), b: end.to_u32() })
+        return id
+    }
+    let split_x = bb.width() >= bb.height()
+    let slice = Vec.with_capacity<IndexEntry>(n)
+    for i in start..end { slice.push(entries[i]) }
+    if split_x {
+        slice.sort_by { a, b => cmp_entry_x(a, b) }
+    } else {
+        slice.sort_by { a, b => cmp_entry_y(a, b) }
+    }
+    for i in 0..n { entries[start + i] = slice[i] }
+
+    let mid = start + n / 2
+    let id = nodes.len().to_u32()
+    nodes.push(BvhNode { bounds: bb, is_leaf: false, a: 0, b: 0 })
+    let l = bvh_build_rec(mut entries, start, mid, leaf_cap, mut nodes)
+    let r = bvh_build_rec(mut entries, mid, end, leaf_cap, mut nodes)
+    nodes[id.to_u64()].a = l
+    nodes[id.to_u64()].b = r
+    id
+}
+
+pub fn Bvh.build(items: [IndexEntry], leaf_cap: u64 = 8) -> Bvh {
+    if items.is_empty() {
+        return Bvh { entries: [], nodes: [], root: .None }
+    }
+    let entries = items.to_vec()
+    let nodes = Vec.with_capacity<BvhNode>(items.len())
+    let root = bvh_build_rec(mut entries, 0, entries.len(), std.num.max(2u64, leaf_cap), mut nodes)
+    Bvh { entries, nodes, root: .Some(root) }
+}
+
+pub fn Bvh.len(b: Bvh) -> u64 { b.entries.len() }
+
+pub fn Bvh.search_bbox(bvh: Bvh, query: geo_core.BBox, mut out_ids: Vec<u64>) {
+    let .Some(root) = bvh.root else { return }
+    let stack = Vec.with_capacity<u32>(64)
+    stack.push(root)
+    while (try stack.pop()).ok() is .Some(ni) {
+        let node = bvh.nodes[ni.to_u64()]
+        if !node.bounds.intersects(query) { continue }
+        if node.is_leaf {
+            for i in node.a.to_u64()..node.b.to_u64() {
+                if bvh.entries[i].bounds.intersects(query) {
+                    out_ids.push(bvh.entries[i].id)
+                }
+            }
+        } else {
+            stack.push(node.a)
+            stack.push(node.b)
+        }
+    }
+}
+
+// ============================================================================
+// 2D Hilbert Space-Filling Curve (Exact Discrete Mapping & Spatial Sort)
+// ============================================================================
+
+/// Maps 2D grid coordinates `(x, y)` in `[0, n)` (where `n = 2^order`) to Hilbert index `d`.
+pub fn hilbert_xy_to_d(order: u32, x_in: u32, y_in: u32) -> u64 {
+    let ord = std.num.min(31u32, std.num.max(1u32, order))
+    let x = x_in.to_u64()
+    let y = y_in.to_u64()
+    let d: u64 = 0
+    let s: u64 = 1u64 << (ord - 1).to_u64()
+    while s > 0 {
+        let rx: u64 = if (x & s) != 0 { 1 } else { 0 }
+        let ry: u64 = if (y & s) != 0 { 1 } else { 0 }
+        d += s * s * ((3 * rx) ^ ry)
+        if ry == 0 {
+            if rx == 1 {
+                let n_m1 = (1u64 << ord.to_u64()) - 1
+                x = n_m1 - x
+                y = n_m1 - y
+            }
+            let tmp = x
+            x = y
+            y = tmp
+        }
+        s = s >> 1
+    }
+    d
+}
+
+/// Maps Hilbert curve index `d` back to 2D grid coordinates `(x, y)` in `[0, 2^order)`.
+pub fn hilbert_d_to_xy(order: u32, d_in: u64) -> (u32, u32) {
+    let ord = std.num.min(31u32, std.num.max(1u32, order))
+    let n = 1u64 << ord.to_u64()
+    let t = d_in
+    let x: u64 = 0
+    let y: u64 = 0
+    let s: u64 = 1
+    while s < n {
+        let rx = 1u64 & (t >> 1)
+        let ry = 1u64 & (t ^ rx)
+        if ry == 0 {
+            if rx == 1 {
+                x = s - 1 - x
+                y = s - 1 - y
+            }
+            let tmp = x
+            x = y
+            y = tmp
+        }
+        x += s * rx
+        y += s * ry
+        t = t >> 2
+        s = s << 1
+    }
+    (x.to_u32(), y.to_u32())
+}
+
+/// Sorts `IndexEntry` items in 2D Hilbert curve order of their bounding-box centers for cache locality.
+pub fn hilbert_sort_entries(items: [IndexEntry]) -> Vec<IndexEntry> {
+    if items.len() <= 1 { return items.to_vec() }
+    let bb = items[0].bounds
+    for i in 1..items.len() { bb = geo_core.BBox.union(bb, items[i].bounds) }
+    let w = std.f64.max(1e-12, bb.width())
+    let h = std.f64.max(1e-12, bb.height())
+    let scale = 65535.0
+    let keyed = Vec.with_capacity<(u64, IndexEntry)>(items.len())
+    for i in 0..items.len() {
+        let ctr = items[i].bounds.center()
+        let gx = std.f64.clamp((ctr.x - bb.min_x) / w * scale, 0.0, scale).to_u32()
+        let gy = std.f64.clamp((ctr.y - bb.min_y) / h * scale, 0.0, scale).to_u32()
+        keyed.push((hilbert_xy_to_d(16, gx, gy), items[i]))
+    }
+    keyed.sort_by { a, b => a.0.cmp(b.0) }
+    let out = Vec.with_capacity<IndexEntry>(items.len())
+    for i in 0..keyed.len() { out.push(keyed[i].1) }
+    out
+}

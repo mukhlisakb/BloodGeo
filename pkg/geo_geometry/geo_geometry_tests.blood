@@ -152,3 +152,118 @@ pub fn bench_pip_64v(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+test "Phase 3b: full DE-9IM predicates (covers, covered_by, touches, crosses, overlaps)" {
+    let sq_a = Geometry.polygon_2d([
+        geo_core.Coord2D { x: 0.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 10.0 },
+        geo_core.Coord2D { x: 0.0, y: 10.0 },
+    ], [])?
+    let sq_touch = Geometry.polygon_2d([
+        geo_core.Coord2D { x: 10.0, y: 0.0 },
+        geo_core.Coord2D { x: 20.0, y: 0.0 },
+        geo_core.Coord2D { x: 20.0, y: 10.0 },
+        geo_core.Coord2D { x: 10.0, y: 10.0 },
+    ], [])?
+    let sq_ovl = Geometry.polygon_2d([
+        geo_core.Coord2D { x: 5.0, y: 5.0 },
+        geo_core.Coord2D { x: 15.0, y: 5.0 },
+        geo_core.Coord2D { x: 15.0, y: 15.0 },
+        geo_core.Coord2D { x: 5.0, y: 15.0 },
+    ], [])?
+    let pt_bnd = Geometry.point(0.0, 5.0)?
+    let line_cross = Geometry.LineString(LineString { coords: CoordSeq.from_2d([
+        geo_core.Coord2D { x: -2.0, y: 5.0 },
+        geo_core.Coord2D { x: 12.0, y: 5.0 },
+    ])? })
+    let line_v = Geometry.LineString(LineString { coords: CoordSeq.from_2d([
+        geo_core.Coord2D { x: 5.0, y: -2.0 },
+        geo_core.Coord2D { x: 5.0, y: 12.0 },
+    ])? })
+
+    // Boundary point is covered by polygon (even though NOT within) and touches it
+    assert covers(sq_a, pt_bnd) && covered_by(pt_bnd, sq_a)
+    assert touches(sq_a, pt_bnd)
+
+    // Adjacent polygons touch, do not overlap
+    assert touches(sq_a, sq_touch) && !overlaps(sq_a, sq_touch)
+    // Overlapping polygons overlap, do not touch
+    assert overlaps(sq_a, sq_ovl) && !touches(sq_a, sq_ovl)
+    // Line crosses polygon and crosses perpendicular line
+    assert crosses(line_cross, sq_a) && crosses(line_cross, line_v)
+}
+
+test "Phase 3b: simplify_rdp, buffer, clip_polygon_bbox, boolean overlays, Delaunay & Voronoi" {
+    // 1. RDP simplification removes small-deviation vertex
+    let line = Geometry.LineString(LineString { coords: CoordSeq.from_2d([
+        geo_core.Coord2D { x: 0.0, y: 0.0 },
+        geo_core.Coord2D { x: 5.0, y: 0.1 },
+        geo_core.Coord2D { x: 10.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 10.0 },
+    ])? })
+    let simp = simplify_rdp(line, 0.5)?
+    if simp is .LineString(ls) {
+        assert ls.coords.len() == 3
+    } else {
+        assert false
+    }
+
+    // 2. Point buffer area ≈ PI * r^2 (r = 5 -> ~78.54)
+    let buf_pt = buffer(Geometry.point(0.0, 0.0)?, 5.0, 16)?
+    let area_circ = planar_area(buf_pt)
+    assert (area_circ - (std.f64.PI * 25.0)).abs() < 0.2
+
+    // 3. Polygon boolean overlays: two 10x10 squares overlapping on 5x5 = 25 area
+    let pa = Polygon.new(LinearRing.from_2d_auto_close([
+        geo_core.Coord2D { x: 0.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 10.0 },
+        geo_core.Coord2D { x: 0.0, y: 10.0 },
+    ])?, [])
+    let pb = Polygon.new(LinearRing.from_2d_auto_close([
+        geo_core.Coord2D { x: 5.0, y: 5.0 },
+        geo_core.Coord2D { x: 15.0, y: 5.0 },
+        geo_core.Coord2D { x: 15.0, y: 15.0 },
+        geo_core.Coord2D { x: 5.0, y: 15.0 },
+    ])?, [])
+
+    let inter = polygon_intersection(pa, pb)?
+    let uni = polygon_union(pa, pb)?
+    let diff = polygon_difference(pa, pb)?
+    let sym = polygon_sym_difference(pa, pb)?
+    assert (planar_area(.MultiPolygon(move inter)) - 25.0).abs() < 1e-6
+    assert (planar_area(.MultiPolygon(move uni)) - 175.0).abs() < 1e-6
+    assert (planar_area(.MultiPolygon(move diff)) - 75.0).abs() < 1e-6
+    assert (planar_area(.MultiPolygon(move sym)) - 150.0).abs() < 1e-6
+
+    // 4. BBox clip
+    let clipped = clip_polygon_bbox(pa, geo_core.BBox.new(2.0, 3.0, 8.0, 9.0)?)?
+    assert (planar_area(.Polygon(move clipped)) - 36.0).abs() < 1e-9
+
+    // 5. Delaunay triangulation of 5 points (4 corners + center -> 4 triangles summing to area 100)
+    let sites: [geo_core.Coord2D; 5] = [
+        geo_core.Coord2D { x: 0.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 10.0 },
+        geo_core.Coord2D { x: 0.0, y: 10.0 },
+        geo_core.Coord2D { x: 5.0, y: 5.0 },
+    ]
+    let tris = delaunay_triangulate(sites)?
+    assert tris.len() == 4
+    let tri_area: f64 = 0.0
+    for i in 0..tris.len() {
+        let t = tris[i]
+        tri_area += 0.5 * ((t.b.x - t.a.x) * (t.c.y - t.a.y) - (t.c.x - t.a.x) * (t.b.y - t.a.y)).abs()
+    }
+    assert (tri_area - 100.0).abs() < 1e-9
+
+    // 6. Clipped Voronoi cells must partition the 10x10 bounding box (sum of areas == 100)
+    let cells = voronoi_cells(sites, geo_core.BBox.new(0.0, 0.0, 10.0, 10.0)?)?
+    assert cells.len() == 5
+    let vor_area: f64 = 0.0
+    for i in 0..cells.len() {
+        vor_area += planar_area(.Polygon(cells[i].clone()))
+    }
+    assert (vor_area - 100.0).abs() < 1e-6
+}

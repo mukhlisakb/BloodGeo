@@ -1,6 +1,6 @@
 Package {
     name: "geo_io"
-    version: "0.1.0"
+    version: "0.1.11"
     caps: [.Fs, .Scheduler]
     test_caps: [.Fs, .Env, .Scheduler]
     deps: [
