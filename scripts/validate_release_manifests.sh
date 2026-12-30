@@ -133,7 +133,7 @@ for pkg in geo_core geo_numeric geo_geometry geo_vector geo_crs geo_index; do
   fi
 done
 
-for pkg in geo_raster geo_remote; do
+for pkg in geo_raster geo_remote geo_terrain geo_hydrology geo_analysis; do
   manifest="pkg/${pkg}/package.blood"
   if ! grep -Eq '^[[:space:]]*caps:[[:space:]]*(\[\]|\[\.Scheduler\])[[:space:]]*$' "$manifest"; then
     echo "ERROR: parallel compute package ${manifest} may only declare 'caps: []' or 'caps: [.Scheduler]'" >&2
@@ -149,7 +149,7 @@ if grep -q 'ffi:' pkg/geo_io/package.blood; then
   echo "ERROR: native driver package pkg/geo_io/package.blood MUST NOT declare ffi:" >&2
   exit 1
 fi
-echo "OK: capability isolation & zero-FFI checks passed for all 9 pkg/* modules"
+echo "OK: capability isolation & zero-FFI checks passed for all pkg/* modules"
 
 if [[ -n "$GITHUB_OUTPUT_FILE" ]]; then
   {

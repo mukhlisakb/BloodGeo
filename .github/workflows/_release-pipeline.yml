@@ -116,9 +116,6 @@ jobs:
           - name: Linux x86-64
             os: ubuntu-24.04
             blood_host: linux-x86_64
-          - name: macOS arm64
-            os: macos-15
-            blood_host: macos-arm64
     steps:
       - name: Checkout target ref
         uses: actions/checkout@v7
@@ -340,11 +337,9 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
 
-          # 1. Prebuilt CLI binaries & benchmark reports
+          # 1. Prebuilt CLI binary & benchmark report (Linux x86-64)
           cp "incoming/platform-linux-x86_64-${TAG}/bloodgeo-${TAG}-linux-x86_64.tar.gz" release-assets/
-          cp "incoming/platform-macos-arm64-${TAG}/bloodgeo-${TAG}-macos-arm64.tar.gz" release-assets/
           cp "incoming/platform-linux-x86_64-${TAG}/bloodgeo-${TAG}-bench-linux-x86_64.txt" release-assets/
-          cp "incoming/platform-macos-arm64-${TAG}/bloodgeo-${TAG}-bench-macos-arm64.txt" release-assets/
 
           # 2. Clean full-repository source archive via git archive
           git archive --format=tar.gz --prefix="bloodgeo-${TAG}/" \
@@ -398,19 +393,21 @@ jobs:
           blood pkg add github:${REPO}@${TAG} --path pkg/geo_crs
           blood pkg add github:${REPO}@${TAG} --path pkg/geo_index
 
-          # Parallel raster & remote sensing packages (compute-only .Scheduler cap, zero host I/O)
+          # Parallel raster, remote sensing, terrain, hydrology & spatial analytics (compute-only .Scheduler cap, zero host I/O)
           blood pkg add github:${REPO}@${TAG} --path pkg/geo_raster --caps .Scheduler
           blood pkg add github:${REPO}@${TAG} --path pkg/geo_remote --caps .Scheduler
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_terrain --caps .Scheduler
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_hydrology --caps .Scheduler
+          blood pkg add github:${REPO}@${TAG} --path pkg/geo_analysis --caps .Scheduler
 
           # Native file format drivers (requires .Fs and transitive .Scheduler for geo_raster)
           blood pkg add github:${REPO}@${TAG} --path pkg/geo_io --caps .Fs,.Scheduler
           \`\`\`
 
-          > **Note:** If you add only \`geo_remote\` or \`geo_io\` without adding \`geo_raster\` directly, declare the transitive \`Grant\` for \`geo_raster\` (\`caps: [.Scheduler]\`) in your \`package.blood\` (or \`workspace.blood\`) as printed by \`blood pkg add --dry-run\`.
+          > **Note:** If you add only \`geo_remote\`, \`geo_terrain\`, \`geo_hydrology\`, \`geo_analysis\`, or \`geo_io\` without adding \`geo_raster\` directly, declare the transitive \`Grant\` for \`geo_raster\` (\`caps: [.Scheduler]\`) in your \`package.blood\` (or \`workspace.blood\`) as printed by \`blood pkg add --dry-run\`.
 
-          ### Prebuilt \`bloodgeo\` CLI Binaries
+          ### Prebuilt \`bloodgeo\` CLI Binary
           - \`bloodgeo-${TAG}-linux-x86_64.tar.gz\`
-          - \`bloodgeo-${TAG}-macos-arm64.tar.gz\`
 
           ### Source & Per-Module Archives
           - \`bloodgeo-${TAG}-src.tar.gz\` (complete workspace source archive)
@@ -423,7 +420,6 @@ jobs:
 
           ### Benchmarks & Verification Checksums
           - \`bloodgeo-${TAG}-bench-linux-x86_64.txt\`
-          - \`bloodgeo-${TAG}-bench-macos-arm64.txt\`
           - \`SHA256SUMS.txt\` — verify downloaded assets with:
             \`\`\`sh
             sha256sum -c SHA256SUMS.txt --ignore-missing

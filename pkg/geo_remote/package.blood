@@ -1,6 +1,6 @@
 Package {
     name: "geo_remote"
-    version: "0.1.11"
+    version: "0.1.12"
     caps: [.Scheduler]
     deps: [
         Dep { name: "geo_core" }

@@ -1,0 +1,410 @@
+namespace geo_hydrology
+
+// ============================================================================
+// Phase 8: Native Hydrological Analysis Engine
+// Priority-Flood depression filling (Barnes et al., 2014), D8 & D-Infinity
+// flow direction, O(N) topological flow accumulation, watershed delineation,
+// stream network extraction, flow distance & Topographic Wetness Index (TWI).
+// ============================================================================
+
+const HYDRO_NODATA: geo_core.NoData = geo_core.NoData.Float(-9999.0)
+const SQRT2: f64 = 1.4142135623730951
+
+// ESRI D8 direction codes & (dr, dc) offsets: E, SE, S, SW, W, NW, N, NE
+const D8_CODES: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128]
+const D8_DR: [i64; 8] = [0, 1, 1, 1, 0, -1, -1, -1]
+const D8_DC: [i64; 8] = [1, 1, 0, -1, -1, -1, 0, 1]
+const D8_DIST: [f64; 8] = [1.0, 1.4142135623730951, 1.0, 1.4142135623730951, 1.0, 1.4142135623730951, 1.0, 1.4142135623730951]
+
+@derive(Copy)
+priv struct FloodCell {
+    elev: f64
+    idx: u64
+}
+
+priv fn flood_push(mut h: Vec<FloodCell>, item: FloodCell) {
+    h.push(item)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if h[i].elev < h[p].elev {
+            let tmp = h[i]; h[i] = h[p]; h[p] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn flood_pop(mut h: Vec<FloodCell>) -> Option<FloodCell> {
+    let n = h.len()
+    if n == 0 { return .None }
+    let top = h[0]
+    let last = h[n - 1]
+    h.truncate(n - 1)
+    let nn = h.len()
+    if nn > 0 {
+        h[0] = last
+        let i: u64 = 0
+        while true {
+            let l = 2 * i + 1
+            let r = 2 * i + 2
+            let best = i
+            if l < nn && h[l].elev < h[best].elev { best = l }
+            if r < nn && h[r].elev < h[best].elev { best = r }
+            if best == i { break }
+            let tmp = h[i]; h[i] = h[best]; h[best] = tmp
+            i = best
+        }
+    }
+    .Some(top)
+}
+
+/// Priority-Flood depression filling (Barnes, Lehman & Mulla, 2014).
+/// Raises interior pits and adds a tiny `eps_gradient` so flat depressions drain monotonically toward outlets.
+pub fn fill_depressions(dem: geo_raster.Raster, eps_gradient: f64 = 1e-4) -> geo_raster.Raster fails { geo_core.GeoError } {
+    let b = dem.bands[0]
+    let w = dem.width
+    let h = dem.height
+    let n = w * h
+    let elev = Vec.with_capacity<f64>(n)
+    let valid = Vec.with_capacity<bool>(n)
+    for i in 0..n {
+        if b.is_valid_at(i)? {
+            valid.push(true)
+            elev.push(b.data.get_f64(i)?)
+        } else {
+            valid.push(false)
+            elev.push(-9999.0)
+        }
+    }
+
+    let closed = Vec.filled<bool>(n, false)
+    let pq = Vec.with_capacity<FloodCell>(w * 2 + h * 2)
+
+    // Seed priority queue with all valid border cells (and cells adjacent to NoData)
+    for r in 0..h {
+        for c in 0..w {
+            let idx = r * w + c
+            if !valid[idx] { closed[idx] = true; continue }
+            let is_edge = r == 0 || r + 1 == h || c == 0 || c + 1 == w
+            if is_edge {
+                closed[idx] = true
+                flood_push(mut pq, FloodCell { elev: elev[idx], idx })
+            }
+        }
+    }
+
+    while flood_pop(mut pq) is .Some(cur) {
+        let r = cur.idx / w
+        let c = cur.idx % w
+        for k in 0..8 {
+            let nr_i = r.to_i64() + D8_DR[k]
+            let nc_i = c.to_i64() + D8_DC[k]
+            if nr_i < 0 || nc_i < 0 || nr_i >= h.to_i64() || nc_i >= w.to_i64() { continue }
+            let nidx = nr_i.to_u64() * w + nc_i.to_u64()
+            if closed[nidx] { continue }
+            closed[nidx] = true
+            let min_elev = cur.elev + eps_gradient
+            if elev[nidx] < min_elev {
+                elev[nidx] = min_elev
+            }
+            flood_push(mut pq, FloodCell { elev: elev[nidx], idx: nidx })
+        }
+    }
+
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if valid[i] {
+            out.push(elev[i].to_f32())
+        } else {
+            mask.set_valid(i, false)?
+            out.push(-9999.0f32)
+        }
+    }
+    let nb = geo_raster.RasterBand.from_f32(1, w, h, move out, HYDRO_NODATA)?
+    geo_raster.Raster.single_band(dem.transform, dem.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}
+
+/// D8 steepest-descent flow direction encoded with ESRI powers of 2 (`1=E..128=NE`, `0=outlet/pit`).
+pub fn d8_flow_direction(dem: geo_raster.Raster) -> geo_raster.Raster fails { geo_core.GeoError } {
+    let b = dem.bands[0]
+    let w = dem.width
+    let h = dem.height
+    let n = w * h
+    let out = Vec.filled<u8>(n, 0)
+    let mask = geo_core.ValidityMask.all_valid(n)
+
+    for r in 0..h {
+        for c in 0..w {
+            let idx = r * w + c
+            let .Some(z0) = b.get_valid_f64(r, c)? else {
+                mask.set_valid(idx, false)?
+                continue
+            }
+            let best_slope = 0.0
+            let best_code: u8 = 0
+            for k in 0..8 {
+                let nr_i = r.to_i64() + D8_DR[k]
+                let nc_i = c.to_i64() + D8_DC[k]
+                if nr_i < 0 || nc_i < 0 || nr_i >= h.to_i64() || nc_i >= w.to_i64() { continue }
+                if b.get_valid_f64(nr_i.to_u64(), nc_i.to_u64())? is .Some(zn) {
+                    let slp = (z0 - zn) / D8_DIST[k]
+                    if slp > best_slope {
+                        best_slope = slp
+                        best_code = D8_CODES[k]
+                    }
+                }
+            }
+            out[idx] = best_code
+        }
+    }
+    let nb = geo_raster.RasterBand.new(1, w, h, .U8(move out), .UInt(0))?
+    geo_raster.Raster.single_band(dem.transform, dem.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}
+
+/// Tarboton (1997) D-Infinity continuous steepest-facet flow angle in radians `[0, 2*PI)` CCW from East (`-1` = flat/pit).
+pub fn dinf_flow_direction(dem: geo_raster.Raster) -> geo_raster.Raster fails { geo_core.GeoError } {
+    let b = dem.bands[0]
+    let w = dem.width
+    let h = dem.height
+    let n = w * h
+    let d1 = dem.transform.a.abs()
+    let d2 = dem.transform.e.abs()
+    if d1 <= 0.0 || d2 <= 0.0 { fail .SingularTransform }
+    let diag_ang = std.f64.atan2(d2, d1)
+    let diag_len = std.f64.hypot(d1, d2)
+
+    // 8 triangular facets around center (e1 = cardinal neighbor, e2 = diagonal neighbor)
+    let f_e1_dr: [i64; 8] = [0, -1, -1, 0, 0, 1, 1, 0]
+    let f_e1_dc: [i64; 8] = [1, 0, 0, -1, -1, 0, 0, 1]
+    let f_e2_dr: [i64; 8] = [-1, -1, -1, -1, 1, 1, 1, 1]
+    let f_e2_dc: [i64; 8] = [1, 1, -1, -1, -1, -1, 1, 1]
+    let f_af: [f64; 8] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+    let f_ac: [f64; 8] = [0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0]
+
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    let idx: u64 = 0
+    for r in 0..h {
+        for c in 0..w {
+            let .Some(e0) = b.get_valid_f64(r, c)? else {
+                mask.set_valid(idx, false)?
+                out.push(-9999.0f32)
+                idx += 1
+                continue
+            }
+            let max_s = 0.0
+            let best_ang = -1.0
+            for f in 0..8 {
+                let r1 = r.to_i64() + f_e1_dr[f]
+                let c1 = c.to_i64() + f_e1_dc[f]
+                let r2 = r.to_i64() + f_e2_dr[f]
+                let c2 = c.to_i64() + f_e2_dc[f]
+                if r1 < 0 || c1 < 0 || r1 >= h.to_i64() || c1 >= w.to_i64() { continue }
+                if r2 < 0 || c2 < 0 || r2 >= h.to_i64() || c2 >= w.to_i64() { continue }
+                let .Some(e1) = b.get_valid_f64(r1.to_u64(), c1.to_u64())? else { continue }
+                let .Some(e2) = b.get_valid_f64(r2.to_u64(), c2.to_u64())? else { continue }
+                let s1 = (e0 - e1) / d1
+                let s2 = (e1 - e2) / d2
+                let r_ang = std.f64.atan2(s2, s1)
+                let s_val = if r_ang < 0.0 {
+                    r_ang = 0.0
+                    s1
+                } else if r_ang > diag_ang {
+                    r_ang = diag_ang
+                    (e0 - e2) / diag_len
+                } else {
+                    std.f64.hypot(s1, s2)
+                }
+                if s_val > max_s {
+                    max_s = s_val
+                    let raw_ang = f_af[f] * r_ang + f_ac[f] * std.f64.HALF_PI
+                    best_ang = if raw_ang < 0.0 { raw_ang + std.f64.TAU } else if raw_ang >= std.f64.TAU { raw_ang - std.f64.TAU } else { raw_ang }
+                }
+            }
+            out.push(best_ang.to_f32())
+            idx += 1
+        }
+    }
+    let nb = geo_raster.RasterBand.from_f32(1, w, h, move out, HYDRO_NODATA)?
+    geo_raster.Raster.single_band(dem.transform, dem.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}
+
+priv fn d8_downstream_idx(code: u8, r: u64, c: u64, w: u64, h: u64) -> Option<u64> {
+    if code == 0 { return .None }
+    for k in 0..8 {
+        if D8_CODES[k] == code {
+            let nr = r.to_i64() + D8_DR[k]
+            let nc = c.to_i64() + D8_DC[k]
+            if nr >= 0 && nc >= 0 && nr < h.to_i64() && nc < w.to_i64() {
+                return .Some(nr.to_u64() * w + nc.to_u64())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// O(N) Kahn's topological sort D8 flow accumulation (contributing cell count including self >= 1).
+pub fn d8_flow_accumulation(fdir: geo_raster.Raster) -> geo_raster.Raster fails { geo_core.GeoError } {
+    let b = fdir.bands[0]
+    let w = fdir.width
+    let h = fdir.height
+    let n = w * h
+    let downstream = Vec.filled<i64>(n, -1)
+    let indeg = Vec.filled<u32>(n, 0)
+    let acc = Vec.filled<u32>(n, 1)
+
+    for r in 0..h {
+        for c in 0..w {
+            let idx = r * w + c
+            let code = b.data.get_f64(idx)?.to_u8()
+            if d8_downstream_idx(code, r, c, w, h) is .Some(ds) {
+                downstream[idx] = ds.to_i64()
+                indeg[ds] += 1
+            }
+        }
+    }
+
+    let queue = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        if indeg[i] == 0 { queue.push(i) }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        let ds_i = downstream[u]
+        if ds_i >= 0 {
+            let ds = ds_i.to_u64()
+            acc[ds] += acc[u]
+            indeg[ds] -= 1
+            if indeg[ds] == 0 { queue.push(ds) }
+        }
+    }
+
+    let nb = geo_raster.RasterBand.new(1, w, h, .U32(move acc), .UInt(0))?
+    geo_raster.Raster.single_band(fdir.transform, fdir.crs.clone(), move nb)?
+}
+
+/// Extracts binary stream network (`UInt8`: 1 where `flow_acc >= threshold`, else 0).
+pub fn extract_streams(facc: geo_raster.Raster, threshold_cells: u32) -> geo_raster.Raster fails { geo_core.GeoError } {
+    let b = facc.bands[0]
+    let n = b.pixel_count()
+    let out = Vec.with_capacity<u8>(n)
+    let thr = threshold_cells.to_f64()
+    for i in 0..n {
+        let v = b.data.get_f64(i)?
+        out.push(if v >= thr { 1 } else { 0 })
+    }
+    let nb = geo_raster.RasterBand.new(1, facc.width, facc.height, .U8(move out), .UInt(0))?
+    geo_raster.Raster.single_band(facc.transform, facc.crs.clone(), move nb)?
+}
+
+/// Delineates the upstream watershed/catchment draining to `(pour_row, pour_col)` (`UInt8`: 1=in basin, 0=outside).
+pub fn delineate_watershed(fdir: geo_raster.Raster, pour_row: u64, pour_col: u64) -> geo_raster.Raster fails { geo_core.GeoError } {
+    let w = fdir.width
+    let h = fdir.height
+    if pour_row >= h || pour_col >= w { fail .OutOfBounds }
+    let b = fdir.bands[0]
+    let n = w * h
+    let out = Vec.filled<u8>(n, 0)
+    let start = pour_row * w + pour_col
+    out[start] = 1
+    let queue = Vec.with_capacity<u64>(n / 4 + 8)
+    queue.push(start)
+
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        let ur = u / w
+        let uc = u % w
+        for k in 0..8 {
+            let nr_i = ur.to_i64() + D8_DR[k]
+            let nc_i = uc.to_i64() + D8_DC[k]
+            if nr_i < 0 || nc_i < 0 || nr_i >= h.to_i64() || nc_i >= w.to_i64() { continue }
+            let nr = nr_i.to_u64()
+            let nc = nc_i.to_u64()
+            let nidx = nr * w + nc
+            if out[nidx] != 0 { continue }
+            let ncode = b.data.get_f64(nidx)?.to_u8()
+            if d8_downstream_idx(ncode, nr, nc, w, h) is .Some(ds) {
+                if ds == u {
+                    out[nidx] = 1
+                    queue.push(nidx)
+                }
+            }
+        }
+    }
+    let nb = geo_raster.RasterBand.new(1, w, h, .U8(move out), .UInt(0))?
+    geo_raster.Raster.single_band(fdir.transform, fdir.crs.clone(), move nb)?
+}
+
+/// Computes downslope flow path length (meters) from every cell to its basin outlet.
+pub fn flow_distance(fdir: geo_raster.Raster) -> geo_raster.Raster fails { geo_core.GeoError } {
+    let b = fdir.bands[0]
+    let w = fdir.width
+    let h = fdir.height
+    let n = w * h
+    let cell = 0.5 * (fdir.transform.a.abs() + fdir.transform.e.abs())
+    let dists = Vec.filled<f32>(n, -1.0f32)
+
+    for i in 0..n {
+        if dists[i] >= 0.0f32 { continue }
+        let chain = Vec.new<(u64, f64)>()
+        let cur = i
+        let base_d = 0.0
+        for _step in 0..n {
+            if dists[cur] >= 0.0f32 {
+                base_d = dists[cur].to_f64()
+                break
+            }
+            let r = cur / w
+            let c = cur % w
+            let code = b.data.get_f64(cur)?.to_u8()
+            if d8_downstream_idx(code, r, c, w, h) is .Some(ds) {
+                let step_len = if code == 2 || code == 8 || code == 32 || code == 128 { cell * SQRT2 } else { cell }
+                chain.push((cur, step_len))
+                cur = ds
+            } else {
+                dists[cur] = 0.0f32
+                base_d = 0.0
+                break
+            }
+        }
+        let running = base_d
+        loop (rem: u64 = chain.len()) {
+            if rem == 0 { break }
+            let (ci, sl) = chain[rem - 1]
+            running += sl
+            dists[ci] = running.to_f32()
+            continue(rem - 1)
+        }
+    }
+    let nb = geo_raster.RasterBand.from_f32(1, w, h, move dists, HYDRO_NODATA)?
+    geo_raster.Raster.single_band(fdir.transform, fdir.crs.clone(), move nb)?
+}
+
+/// Topographic Wetness Index: `TWI = ln((facc * cell_size) / max(tan(slope_rad), 1e-4))`.
+pub fn topographic_wetness_index(facc: geo_raster.Raster, slope_rad: geo_raster.Raster) -> geo_raster.Raster fails { geo_core.GeoError } {
+    if !geo_raster.Raster.grid_matches(facc, slope_rad) { fail .GridMismatch }
+    let n = facc.width * facc.height
+    let cell = 0.5 * (facc.transform.a.abs() + facc.transform.e.abs())
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if !facc.bands[0].is_valid_at(i)? || !slope_rad.bands[0].is_valid_at(i)? {
+            mask.set_valid(i, false)?
+            out.push(-9999.0f32)
+        } else {
+            let a_spec = std.f64.max(1.0, facc.bands[0].data.get_f64(i)?) * cell
+            let tan_b = std.f64.max(1e-4, std.f64.tan(slope_rad.bands[0].data.get_f64(i)?))
+            out.push(std.f64.ln(a_spec / tan_b).to_f32())
+        }
+    }
+    let nb = geo_raster.RasterBand.from_f32(1, facc.width, facc.height, move out, HYDRO_NODATA)?
+    geo_raster.Raster.single_band(facc.transform, facc.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}

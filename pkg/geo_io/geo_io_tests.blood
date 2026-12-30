@@ -2,7 +2,7 @@ namespace geo_io
 
 test "Driver registry discovery and magic-byte detection" {
     let all = list_drivers()
-    assert all.len() == 7
+    assert all.len() == 13
     assert find_driver("gtiff") is .Some(_)
     assert find_driver("AAIGrid") is .Some(_)
     assert find_driver("geojson") is .Some(_)
@@ -240,4 +240,64 @@ test "fuzz: GeoTIFF & LZW decoders never trap on arbitrary bytes" (seed: u64, mu
     let r3 = try packbits_decode(buf, 4096)
     // Any Ok or Err is acceptable; crashing/trapping fails the fuzz test!
     assert (r1.is_ok() || r1.is_err()) && (r2.is_ok() || r2.is_err()) && (r3.is_ok() || r3.is_err())
+}
+
+test "Phase 7: BigTIFF roundtrip, COG IFDs-first encoding/validation, Shapefile (.shp/.shx/.dbf), GeoJSONSeq, GPX & KML" {
+    let lim = geo_core.ParseLimits.default()
+
+    // 1. BigTIFF (version 43) encode & decode roundtrip with DEFLATE
+    let gt = geo_core.AffineTransform.north_up(500000.0, 9300000.0, 10.0, 10.0)?
+    let vals = Vec.with_capacity<f32>(256)
+    for i in 0..256 { vals.push((i.to_f64() * 0.5 + 1.0).to_f32()) }
+    let r = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), geo_raster.RasterBand.from_f32(1, 16, 16, move vals, .Float(-9999.0))?)?
+    let btf = encode_bigtiff(r, GeoTiffWriteOptions.default())?
+    assert detect_driver_bytes(btf.view_of()) == .Some(.BigTiff)
+    let r_btf = decode_bigtiff(btf.view_of(), lim)?
+    assert r_btf.width == 16 && r_btf.height == 16 && r_btf.crs.epsg_code() == .Some(3857)
+    assert (r_btf.bands[0].get_f64(3, 5)? - r.bands[0].get_f64(3, 5)?).abs() < 1e-6
+
+    // 2. Cloud Optimized GeoTIFF (COG) with 2x & 4x overviews + IFDs-before-data validation
+    let cog = encode_cog(r, [2u32, 4u32], .Deflate, 16)?
+    let v_cog = validate_cog(cog.view_of(), lim)?
+    assert v_cog.is_valid_cog && v_cog.is_tiled && v_cog.ifds_before_data && v_cog.overview_count == 2
+    let r_cog = decode_geotiff(cog.view_of(), lim)?
+    assert r_cog.width == 16 && r_cog.height == 16
+    assert (r_cog.bands[0].get_f64(7, 9)? - r.bands[0].get_f64(7, 9)?).abs() < 1e-6
+
+    // 3. ESRI Shapefile (.shp + .shx + .dbf) roundtrip for Polygons with attributes
+    let fc = geo_vector.FeatureCollection.new(geo_core.Crs.wgs84())
+    let p1 = geo_vector.Feature.new(.Some(geo_geometry.Geometry.polygon_2d([
+        geo_core.Coord2D { x: 0.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 0.0 },
+        geo_core.Coord2D { x: 10.0, y: 10.0 },
+        geo_core.Coord2D { x: 0.0, y: 10.0 },
+    ], [])?))
+    p1.set_prop("name", .Str("parcel_1"))
+    fc.push(move p1)
+    let bundle = encode_shapefile(fc)?
+    assert detect_driver_bytes(bundle.shp.view_of()) == .Some(.Shapefile)
+    let fc_dec = decode_shapefile(bundle.shp.view_of(), .Some(bundle.dbf.view_of()), lim)?
+    assert fc_dec.len() == 1
+    assert fc_dec.features[0].get_prop_cloned("name") == .Some(.Str("parcel_1"))
+    if fc_dec.features[0].geometry is .Some(g) {
+        assert (geo_geometry.planar_area(g) - 100.0).abs() < 1e-9
+    } else {
+        assert false
+    }
+
+    // 4. GeoJSONSeq (RFC 8142 with RS=0x1E), GPX & KML roundtrips
+    let pts_fc = geo_vector.FeatureCollection.new(geo_core.Crs.wgs84())
+    let wp = geo_vector.Feature.new(.Some(geo_geometry.Geometry.point(106.8456, -6.2088)?))
+    wp.set_prop("name", .Str("Jakarta"))
+    pts_fc.push(move wp)
+    let seq_txt = to_geojson_seq(pts_fc, true)
+    let seq_dec = from_geojson_seq(seq_txt, lim)?
+    assert seq_dec.len() == 1
+
+    let gpx_txt = to_gpx(pts_fc)
+    let gpx_dec = from_gpx(gpx_txt, lim)?
+    assert gpx_dec.len() == 1
+
+    let kml_txt = to_kml(pts_fc)
+    assert kml_txt.contains("<Point><coordinates>106.8456,-6.2088</coordinates></Point>")
 }

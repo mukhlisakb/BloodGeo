@@ -1,0 +1,46 @@
+namespace geo_terrain
+
+test "Phase 8 Terrain: Horn slope/aspect/hillshade, curvature, TRI, TPI, 3D surface area, viewshed & contours" {
+    // 10x10 tilted plane: z(r, c) = 100 + 10*c (cell_size = 10m -> rise/run = 1.0 -> exact 45° slope facing West = 270°)
+    let w: u64 = 10
+    let h: u64 = 10
+    let vals = Vec.with_capacity<f32>(w * h)
+    for _r in 0..h {
+        for c in 0..w {
+            vals.push((100.0 + 10.0 * c.to_f64()).to_f32())
+        }
+    }
+    let gt = geo_core.AffineTransform.north_up(0.0, 100.0, 10.0, 10.0)?
+    let dem = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), geo_raster.RasterBand.from_f32(1, w, h, move vals, TERRAIN_NODATA)?)?
+
+    let slp = slope(dem, .Degrees, 1.0)?
+    assert (slp.bands[0].get_f64(5, 5)? - 45.0).abs() < 1e-4
+
+    let asp = aspect(dem, 1.0)?
+    assert (asp.bands[0].get_f64(5, 5)? - 270.0).abs() < 1e-3
+
+    let hs = hillshade(dem, 315.0, 45.0, 1.0)?
+    assert hs.bands[0].dtype() == .UInt8
+    assert hs.bands[0].get_f64(5, 5)? > 100.0
+
+    let curv = curvature(dem)?
+    assert curv.bands[0].get_f64(5, 5)?.abs() < 1e-4
+
+    let tri = terrain_ruggedness_index(dem)?
+    assert tri.bands[0].get_f64(5, 5)? > 0.0
+
+    let tpi = topographic_position_index(dem)?
+    assert tpi.bands[0].get_f64(5, 5)?.abs() < 1e-4
+
+    // 3D surface area of 9x9 quads (90x90m planar = 8100 m²) tilted at 45° = 8100 * sqrt(2)
+    let sa = surface_area_3d(dem)?
+    assert (sa - 8100.0 * std.f64.sqrt(2.0)).abs() < 1e-3
+
+    // Viewshed from observer at (5, 5) with +2m height on tilted plane sees entire plane
+    let vs = viewshed(dem, 5, 5, 2.0, 0)?
+    assert vs.bands[0].get_f64(5, 0)? == 1.0 && vs.bands[0].get_f64(5, 9)? == 1.0
+
+    // Contours at interval 20m extract segments across z in [100, 190]
+    let contours = extract_contours(dem, 20.0, 0.0)?
+    assert contours.len() > 20
+}

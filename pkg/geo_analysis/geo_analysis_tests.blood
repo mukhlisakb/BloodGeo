@@ -1,0 +1,78 @@
+namespace geo_analysis
+
+test "Phase 8 Analytics: IDW, Ordinary Kriging, Moran's I, Getis-Ord Gi*, KDE, Dijkstra, Cost-Distance, MCDA & PointCloud" {
+    let samples: [SamplePoint; 5] = [
+        SamplePoint { coord: geo_core.Coord2D { x: 0.0, y: 0.0 }, value: 10.0 },
+        SamplePoint { coord: geo_core.Coord2D { x: 10.0, y: 0.0 }, value: 20.0 },
+        SamplePoint { coord: geo_core.Coord2D { x: 0.0, y: 10.0 }, value: 10.0 },
+        SamplePoint { coord: geo_core.Coord2D { x: 10.0, y: 10.0 }, value: 20.0 },
+        SamplePoint { coord: geo_core.Coord2D { x: 5.0, y: 5.0 }, value: 15.0 },
+    ]
+    // IDW exact at sample & symmetric midpoint
+    assert (idw_point(samples, geo_core.Coord2D { x: 5.0, y: 5.0 }, 2.0, 5)? - 15.0).abs() < 1e-12
+    assert (idw_point(samples, geo_core.Coord2D { x: 5.0, y: 0.0 }, 2.0, 5)? - 15.0).abs() < 1e-6
+
+    let gt = geo_core.AffineTransform.north_up(0.0, 10.0, 2.5, 2.5)?
+    let idw_r = idw_grid(samples, 4, 4, gt, geo_core.Crs.web_mercator(), 2.0, 4)?
+    assert idw_r.width == 4 && idw_r.height == 4
+
+    // Ordinary Kriging at symmetric center (5,5) from 4 corner samples yields unbiased mean 15.0
+    let corners: [SamplePoint; 4] = [samples[0], samples[1], samples[2], samples[3]]
+    let vmodel = VariogramModel { kind: .Spherical, nugget: 0.1, sill: 5.0, range: 20.0 }
+    let (k_est, k_var) = ordinary_kriging_point(corners, geo_core.Coord2D { x: 5.0, y: 5.0 }, vmodel)?
+    assert (k_est - 15.0).abs() < 1e-6 && k_var >= 0.0
+
+    // Moran's I positive autocorrelation for spatially clustered high/low values
+    let clustered: [SamplePoint; 6] = [
+        SamplePoint { coord: geo_core.Coord2D { x: 0.0, y: 0.0 }, value: 100.0 },
+        SamplePoint { coord: geo_core.Coord2D { x: 1.0, y: 0.0 }, value: 98.0 },
+        SamplePoint { coord: geo_core.Coord2D { x: 0.0, y: 1.0 }, value: 102.0 },
+        SamplePoint { coord: geo_core.Coord2D { x: 50.0, y: 50.0 }, value: 1.0 },
+        SamplePoint { coord: geo_core.Coord2D { x: 51.0, y: 50.0 }, value: 2.0 },
+        SamplePoint { coord: geo_core.Coord2D { x: 50.0, y: 51.0 }, value: 0.0 },
+    ]
+    assert morans_i(clustered, 5.0)? > 0.8
+    let gi = getis_ord_gi_star(clustered, 5.0)?
+    assert gi[0] > 1.0 && gi[3] < -1.0
+
+    // KDE peaks near point cluster
+    let kde_r = kde_grid([geo_core.Coord2D { x: 2.5, y: 7.5 }, geo_core.Coord2D { x: 2.6, y: 7.4 }], 2.0, 4, 4, gt, geo_core.Crs.web_mercator())?
+    assert kde_r.bands[0].get_f64(1, 1)? > kde_r.bands[0].get_f64(3, 3)?
+
+    // Dijkstra shortest path
+    let g = WeightedGraph.new(4)
+    g.add_edge(0, 1, 1.0)?
+    g.add_edge(1, 2, 2.0)?
+    g.add_edge(0, 2, 10.0)?
+    g.add_edge(2, 3, 3.0)?
+    let .Some((cost, path)) = dijkstra_shortest_path(g, 0, 3)? else { assert false; return }
+    assert (cost - 6.0).abs() < 1e-12 && path.len() == 4 && path[1] == 1
+
+    // Cost-distance on uniform friction = 2.0, cell = 10.0 -> 3 cells right = 60.0
+    let fric = geo_raster.Raster.single_band(
+        geo_core.AffineTransform.north_up(0.0, 50.0, 10.0, 10.0)?,
+        geo_core.Crs.web_mercator(),
+        geo_raster.RasterBand.from_f32(1, 5, 5, Vec.filled<f32>(25, 2.0f32), .Float(-9999.0))?,
+    )?
+    let cd = cost_distance(fric, [(0, 0)])?
+    assert cd.bands[0].get_f64(0, 0)? == 0.0
+    assert (cd.bands[0].get_f64(0, 3)? - 60.0).abs() < 1e-4
+
+    // Weighted overlay MCDA: 0.25 * 10 + 0.75 * 30 = 25.0
+    let r1 = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), geo_raster.RasterBand.from_f32(1, 4, 4, Vec.filled<f32>(16, 10.0f32), .Float(-9999.0))?)?
+    let r2 = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), geo_raster.RasterBand.from_f32(1, 4, 4, Vec.filled<f32>(16, 30.0f32), .Float(-9999.0))?)?
+    let mcda = weighted_overlay([r1, r2], [0.25, 0.75])?
+    assert (mcda.bands[0].get_f64(0, 0)? - 25.0).abs() < 1e-5
+
+    // Point cloud voxel downsampling merges 2 points in same 1m voxel into centroid
+    let pc = PointCloud3D {
+        points: [
+            geo_core.Coord3D { x: 0.2, y: 0.2, z: 1.2 },
+            geo_core.Coord3D { x: 0.4, y: 0.6, z: 1.8 },
+            geo_core.Coord3D { x: 5.5, y: 5.5, z: 10.0 },
+        ]
+    }
+    let ds = pc.voxel_downsample(1.0)?
+    assert ds.points.len() == 2
+    assert (ds.points[0].z - 1.5).abs() < 1e-9
+}

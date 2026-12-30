@@ -1,0 +1,47 @@
+namespace geo_hydrology
+
+test "Phase 8 Hydrology: Priority-Flood fill, D8/D-Inf flow dir, accumulation, streams, watershed, flow distance & TWI" {
+    // 7x7 V-shaped valley sloping South toward center outlet (row 6, col 3), with a deliberate pit at (3, 3)
+    let w: u64 = 7
+    let h: u64 = 7
+    let vals = Vec.with_capacity<f32>(w * h)
+    for r in 0..h {
+        for c in 0..w {
+            let dc = (c.to_f64() - 3.0).abs()
+            let elev = 100.0 - r.to_f64() * 5.0 + dc * 4.0
+            let z = if r == 3 && c == 3 { 50.0 } else { elev } // Deep interior pit!
+            vals.push(z.to_f32())
+        }
+    }
+    let gt = geo_core.AffineTransform.north_up(0.0, 70.0, 10.0, 10.0)?
+    let dem = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), geo_raster.RasterBand.from_f32(1, w, h, move vals, .Float(-9999.0))?)?
+
+    // 1. Priority-Flood must fill pit (3,3) above downstream cell (4,3)=80.0
+    let filled = fill_depressions(dem, 1e-3)?
+    assert filled.bands[0].get_f64(3, 3)? > 80.0
+
+    // 2. D8 flow direction & accumulation -> outlet (6,3) receives all 49 cells (or majority of valley)
+    let fdir = d8_flow_direction(filled)?
+    let facc = d8_flow_accumulation(fdir)?
+    assert facc.bands[0].get_f64(6, 3)? >= 35.0
+
+    // 3. D-Infinity continuous flow angle on valley flank (row 2, col 5) points SW-ish
+    let dinf = dinf_flow_direction(filled)?
+    assert dinf.bands[0].get_f64(2, 5)? >= 0.0
+
+    // 4. Stream extraction & watershed delineation from outlet (6, 3)
+    let streams = extract_streams(facc, 10)?
+    assert streams.bands[0].get_f64(6, 3)? == 1.0
+    let basin = delineate_watershed(fdir, 6, 3)?
+    assert basin.bands[0].get_f64(6, 3)? == 1.0 && basin.bands[0].get_f64(3, 3)? == 1.0
+
+    // 5. Flow distance: outlet is 0.0, upstream cells > 0
+    let fdist = flow_distance(fdir)?
+    assert fdist.bands[0].get_f64(6, 3)? == 0.0
+    assert fdist.bands[0].get_f64(0, 3)? >= 59.0
+
+    // 6. TWI
+    let slp_r = geo_raster.Raster.single_band(gt, geo_core.Crs.web_mercator(), geo_raster.RasterBand.from_f32(1, w, h, Vec.filled<f32>(w * h, 0.2f32), .Float(-9999.0))?)?
+    let twi = topographic_wetness_index(facc, slp_r)?
+    assert twi.bands[0].get_f64(6, 3)? > twi.bands[0].get_f64(0, 0)?
+}

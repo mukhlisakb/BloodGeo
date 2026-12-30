@@ -1,0 +1,14 @@
+Package {
+    name: "geo_terrain"
+    version: "0.1.12"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "geo_core" }
+        Dep { name: "geo_numeric" }
+        Dep { name: "geo_raster", caps: [.Scheduler] }
+        Dep { name: "geo_geometry" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

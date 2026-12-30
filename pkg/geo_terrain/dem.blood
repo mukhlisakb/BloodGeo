@@ -1,0 +1,399 @@
+namespace geo_terrain
+
+// ============================================================================
+// Phase 8: Native Digital Elevation Model (DEM) Geomorphometry Engine
+// Horn (1981) slope/aspect/hillshade, Zevenbergen-Thorne curvature, TRI, TPI,
+// Marching-Squares contours, Line-of-Sight, Viewshed, and 3D Surface Area.
+// ============================================================================
+
+pub const TERRAIN_NODATA: geo_core.NoData = geo_core.NoData.Float(-9999.0)
+const TERRAIN_FILL: f32 = -9999.0f32
+const RAD_TO_DEG: f64 = 180.0 / std.f64.PI
+const DEG_TO_RAD: f64 = std.f64.PI / 180.0
+
+/// Fetches the 3×3 elevation window around `(row, col)`, clamping edges and falling back to center for valid neighbors.
+priv fn fetch_3x3(band: geo_raster.RasterBand, row: u64, col: u64) -> Option<[f64; 9]> fails { geo_core.GeoError } {
+    let .Some(z4) = band.get_valid_f64(row, col)? else { return .None }
+    let w = band.width
+    let h = band.height
+    let r_up = if row > 0 { row - 1 } else { 0 }
+    let r_dn = std.num.min(h - 1, row + 1)
+    let c_lt = if col > 0 { col - 1 } else { 0 }
+    let c_rt = std.num.min(w - 1, col + 1)
+
+    let z0 = band.get_valid_f64(r_up, c_lt)? ?? z4
+    let z1 = band.get_valid_f64(r_up, col)? ?? z4
+    let z2 = band.get_valid_f64(r_up, c_rt)? ?? z4
+    let z3 = band.get_valid_f64(row, c_lt)? ?? z4
+    let z5 = band.get_valid_f64(row, c_rt)? ?? z4
+    let z6 = band.get_valid_f64(r_dn, c_lt)? ?? z4
+    let z7 = band.get_valid_f64(r_dn, col)? ?? z4
+    let z8 = band.get_valid_f64(r_dn, c_rt)? ?? z4
+    .Some([z0, z1, z2, z3, z4, z5, z6, z7, z8])
+}
+
+/// Horn (1981) 3×3 weighted finite-difference gradients `(dz/dx, dz/dy)`.
+priv fn horn_grad(z: [f64; 9], cell_x: f64, cell_y: f64, z_factor: f64) -> (f64, f64) {
+    let dz_dx = ((z[2] + 2.0 * z[5] + z[8]) - (z[0] + 2.0 * z[3] + z[6])) * z_factor / (8.0 * cell_x)
+    let dz_dy = ((z[6] + 2.0 * z[7] + z[8]) - (z[0] + 2.0 * z[1] + z[2])) * z_factor / (8.0 * cell_y)
+    (dz_dx, dz_dy)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SlopeUnit {
+    Degrees
+    Radians
+    Percent
+}
+
+/// Horn (1981) terrain slope over a DEM raster. Assumes projected linear X/Y units (or scaled via `z_factor`).
+pub fn slope(dem: geo_raster.Raster, unit: SlopeUnit = .Degrees, z_factor: f64 = 1.0) -> geo_raster.Raster fails { geo_core.GeoError } {
+    if !z_factor.is_finite() || z_factor <= 0.0 { fail .InvalidArgument }
+    let b = dem.bands[0]
+    let cx = dem.transform.a.abs()
+    let cy = dem.transform.e.abs()
+    if cx <= 0.0 || cy <= 0.0 { fail .SingularTransform }
+    let n = b.pixel_count()
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+
+    let idx: u64 = 0
+    for r in 0..dem.height {
+        for c in 0..dem.width {
+            if fetch_3x3(b, r, c)? is .Some(z) {
+                let (gx, gy) = horn_grad(z, cx, cy, z_factor)
+                let rise_run = std.f64.hypot(gx, gy)
+                let val = match unit {
+                    .Radians => std.f64.atan(rise_run)
+                    .Degrees => std.f64.atan(rise_run) * RAD_TO_DEG
+                    .Percent => rise_run * 100.0
+                }
+                out.push(val.to_f32())
+            } else {
+                mask.set_valid(idx, false)?
+                out.push(TERRAIN_FILL)
+            }
+            idx += 1
+        }
+    }
+    let nb = geo_raster.RasterBand.from_f32(1, dem.width, dem.height, move out, TERRAIN_NODATA)?
+    geo_raster.Raster.single_band(dem.transform, dem.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}
+
+/// Horn (1981) terrain aspect in degrees clockwise from North `[0, 360)`. Flat areas yield `-1.0`.
+pub fn aspect(dem: geo_raster.Raster, z_factor: f64 = 1.0) -> geo_raster.Raster fails { geo_core.GeoError } {
+    let b = dem.bands[0]
+    let cx = dem.transform.a.abs()
+    let cy = dem.transform.e.abs()
+    if cx <= 0.0 || cy <= 0.0 { fail .SingularTransform }
+    let n = b.pixel_count()
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+
+    let idx: u64 = 0
+    for r in 0..dem.height {
+        for c in 0..dem.width {
+            if fetch_3x3(b, r, c)? is .Some(z) {
+                let (gx, gy) = horn_grad(z, cx, cy, z_factor)
+                if gx == 0.0 && gy == 0.0 {
+                    out.push(-1.0f32)
+                } else {
+                    // Downslope direction clockwise from North (row increases southward, so -gy is North)
+                    let deg = 90.0 - std.f64.atan2(gy, -gx) * RAD_TO_DEG
+                    let norm = if deg < 0.0 { deg + 360.0 } else if deg >= 360.0 { deg - 360.0 } else { deg }
+                    out.push(norm.to_f32())
+                }
+            } else {
+                mask.set_valid(idx, false)?
+                out.push(TERRAIN_FILL)
+            }
+            idx += 1
+        }
+    }
+    let nb = geo_raster.RasterBand.from_f32(1, dem.width, dem.height, move out, TERRAIN_NODATA)?
+    geo_raster.Raster.single_band(dem.transform, dem.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}
+
+/// Standard GDAL/ESRI analytical hillshade (`UInt8` in `[1, 255]`, `0` = NoData).
+pub fn hillshade(
+    dem: geo_raster.Raster,
+    azimuth_deg: f64 = 315.0,
+    altitude_deg: f64 = 45.0,
+    z_factor: f64 = 1.0,
+) -> geo_raster.Raster fails { geo_core.GeoError } {
+    if !azimuth_deg.is_finite() || !altitude_deg.is_finite() || altitude_deg < 0.0 || altitude_deg > 90.0 {
+        fail .InvalidArgument
+    }
+    let b = dem.bands[0]
+    let cx = dem.transform.a.abs()
+    let cy = dem.transform.e.abs()
+    if cx <= 0.0 || cy <= 0.0 { fail .SingularTransform }
+
+    let zenith_rad = (90.0 - altitude_deg) * DEG_TO_RAD
+    let az_math = (360.0 - azimuth_deg + 90.0) * DEG_TO_RAD
+    let (sin_z, cos_z) = std.f64.sin_cos(zenith_rad)
+
+    let n = b.pixel_count()
+    let out = Vec.with_capacity<u8>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    let idx: u64 = 0
+    for r in 0..dem.height {
+        for c in 0..dem.width {
+            if fetch_3x3(b, r, c)? is .Some(z) {
+                let (gx, gy) = horn_grad(z, cx, cy, z_factor)
+                let slp = std.f64.atan(std.f64.hypot(gx, gy))
+                let asp = if gx != 0.0 {
+                    let a = std.f64.atan2(gy, -gx)
+                    if a < 0.0 { a + std.f64.TAU } else { a }
+                } else if gy > 0.0 {
+                    std.f64.HALF_PI
+                } else if gy < 0.0 {
+                    1.5 * std.f64.PI
+                } else {
+                    0.0
+                }
+                let shade = cos_z * std.f64.cos(slp) + sin_z * std.f64.sin(slp) * std.f64.cos(az_math - asp)
+                let v = std.f64.clamp(std.f64.round(shade * 254.0) + 1.0, 1.0, 255.0).to_u8()
+                out.push(v)
+            } else {
+                mask.set_valid(idx, false)?
+                out.push(0)
+            }
+            idx += 1
+        }
+    }
+    let nb = geo_raster.RasterBand.new(1, dem.width, dem.height, .U8(move out), .UInt(0))?
+    geo_raster.Raster.single_band(dem.transform, dem.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}
+
+/// Zevenbergen-Thorne (1987) Laplacian/total curvature (`-2*(D+E)`).
+pub fn curvature(dem: geo_raster.Raster) -> geo_raster.Raster fails { geo_core.GeoError } {
+    let b = dem.bands[0]
+    let l = 0.5 * (dem.transform.a.abs() + dem.transform.e.abs())
+    if l <= 0.0 { fail .SingularTransform }
+    let l2 = l * l
+    let n = b.pixel_count()
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    let idx: u64 = 0
+    for r in 0..dem.height {
+        for c in 0..dem.width {
+            if fetch_3x3(b, r, c)? is .Some(z) {
+                let d_coeff = ((z[3] + z[5]) * 0.5 - z[4]) / l2
+                let e_coeff = ((z[1] + z[7]) * 0.5 - z[4]) / l2
+                out.push((-2.0 * (d_coeff + e_coeff)).to_f32())
+            } else {
+                mask.set_valid(idx, false)?
+                out.push(TERRAIN_FILL)
+            }
+            idx += 1
+        }
+    }
+    let nb = geo_raster.RasterBand.from_f32(1, dem.width, dem.height, move out, TERRAIN_NODATA)?
+    geo_raster.Raster.single_band(dem.transform, dem.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}
+
+/// Terrain Ruggedness Index (Riley et al., 1999): RMS elevation difference from 8 neighbors.
+pub fn terrain_ruggedness_index(dem: geo_raster.Raster) -> geo_raster.Raster fails { geo_core.GeoError } {
+    let b = dem.bands[0]
+    let n = b.pixel_count()
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    let idx: u64 = 0
+    for r in 0..dem.height {
+        for c in 0..dem.width {
+            if fetch_3x3(b, r, c)? is .Some(z) {
+                let s: f64 = 0.0
+                for k in 0..9 {
+                    if k != 4 {
+                        let d = z[k] - z[4]
+                        s += d * d
+                    }
+                }
+                out.push(std.f64.sqrt(s).to_f32())
+            } else {
+                mask.set_valid(idx, false)?
+                out.push(TERRAIN_FILL)
+            }
+            idx += 1
+        }
+    }
+    let nb = geo_raster.RasterBand.from_f32(1, dem.width, dem.height, move out, TERRAIN_NODATA)?
+    geo_raster.Raster.single_band(dem.transform, dem.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}
+
+/// Topographic Position Index (TPI): center elevation minus mean of 8 surrounding cells.
+pub fn topographic_position_index(dem: geo_raster.Raster) -> geo_raster.Raster fails { geo_core.GeoError } {
+    let b = dem.bands[0]
+    let n = b.pixel_count()
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    let idx: u64 = 0
+    for r in 0..dem.height {
+        for c in 0..dem.width {
+            if fetch_3x3(b, r, c)? is .Some(z) {
+                let mean8 = (z[0] + z[1] + z[2] + z[3] + z[5] + z[6] + z[7] + z[8]) / 8.0
+                out.push((z[4] - mean8).to_f32())
+            } else {
+                mask.set_valid(idx, false)?
+                out.push(TERRAIN_FILL)
+            }
+            idx += 1
+        }
+    }
+    let nb = geo_raster.RasterBand.from_f32(1, dem.width, dem.height, move out, TERRAIN_NODATA)?
+    geo_raster.Raster.single_band(dem.transform, dem.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}
+
+/// Computes total 3D surface area (same units² as X/Y/Z) across valid DEM quads using 2-triangle subdivision.
+pub fn surface_area_3d(dem: geo_raster.Raster) -> f64 fails { geo_core.GeoError } {
+    let b = dem.bands[0]
+    let dx = dem.transform.a.abs()
+    let dy = dem.transform.e.abs()
+    let total: f64 = 0.0
+    if dem.width < 2 || dem.height < 2 { return 0.0 }
+    for r in 0..(dem.height - 1) {
+        for c in 0..(dem.width - 1) {
+            let .Some(z00) = b.get_valid_f64(r, c)? else { continue }
+            let .Some(z10) = b.get_valid_f64(r, c + 1)? else { continue }
+            let .Some(z01) = b.get_valid_f64(r + 1, c)? else { continue }
+            let .Some(z11) = b.get_valid_f64(r + 1, c + 1)? else { continue }
+            // Triangle 1: (0,0,z00), (dx,0,z10), (0,dy,z01)
+            let dz1x = z10 - z00
+            let dz1y = z01 - z00
+            let a1 = 0.5 * std.f64.sqrt((dy * dz1x) * (dy * dz1x) + (dx * dz1y) * (dx * dz1y) + (dx * dy) * (dx * dy))
+            // Triangle 2: (dx,dy,z11), (0,dy,z01), (dx,0,z10)
+            let dz2x = z11 - z01
+            let dz2y = z11 - z10
+            let a2 = 0.5 * std.f64.sqrt((dy * dz2x) * (dy * dz2x) + (dx * dz2y) * (dx * dz2y) + (dx * dy) * (dx * dy))
+            total += a1 + a2
+        }
+    }
+    total
+}
+
+/// Binary line-of-sight visibility test from `(obs_row, obs_col)` + `obs_offset_m` to `(tgt_row, tgt_col)` + `tgt_offset_m`.
+pub fn line_of_sight(
+    dem: geo_raster.Raster,
+    obs_row: u64,
+    obs_col: u64,
+    obs_offset_m: f64,
+    tgt_row: u64,
+    tgt_col: u64,
+    tgt_offset_m: f64,
+) -> bool fails { geo_core.GeoError } {
+    let b = dem.bands[0]
+    let .Some(z_obs_raw) = b.get_valid_f64(obs_row, obs_col)? else { return false }
+    let .Some(z_tgt_raw) = b.get_valid_f64(tgt_row, tgt_col)? else { return false }
+    if obs_row == tgt_row && obs_col == tgt_col { return true }
+    let z0 = z_obs_raw + obs_offset_m
+    let z1 = z_tgt_raw + tgt_offset_m
+
+    let dr = tgt_row.to_f64() - obs_row.to_f64()
+    let dc = tgt_col.to_f64() - obs_col.to_f64()
+    let steps = std.num.max(1u64, std.f64.ceil(std.f64.hypot(dr, dc) * 2.0).to_u64())
+    for s in 1..steps {
+        let t = s.to_f64() / steps.to_f64()
+        let rf = obs_row.to_f64() + t * dr
+        let cf = obs_col.to_f64() + t * dc
+        // Bilinear terrain interpolation along the ray avoids integer-grid stair-stepping artifacts
+        if geo_raster.sample_band_at(b, cf + 0.5, rf + 0.5, .Bilinear)? is .Some(z_cur) {
+            let ray_z = z0 + t * (z1 - z0)
+            if z_cur > ray_z + 1e-6 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Computes a binary viewshed raster (`UInt8`: 1=visible, 0=hidden/outside radius) from an observer cell.
+pub fn viewshed(
+    dem: geo_raster.Raster,
+    obs_row: u64,
+    obs_col: u64,
+    obs_offset_m: f64,
+    max_radius_px: u64,
+) -> geo_raster.Raster fails { geo_core.GeoError } {
+    if obs_row >= dem.height || obs_col >= dem.width { fail .OutOfBounds }
+    let n = dem.width * dem.height
+    let out = Vec.filled<u8>(n, 0)
+    let r2_max = (max_radius_px * max_radius_px).to_f64()
+    for r in 0..dem.height {
+        let dr = r.to_f64() - obs_row.to_f64()
+        for c in 0..dem.width {
+            let dc = c.to_f64() - obs_col.to_f64()
+            if max_radius_px == 0 || (dr * dr + dc * dc) <= r2_max {
+                if line_of_sight(dem, obs_row, obs_col, obs_offset_m, r, c, 0.0)? {
+                    out[r * dem.width + c] = 1
+                }
+            }
+        }
+    }
+    let nb = geo_raster.RasterBand.new(1, dem.width, dem.height, .U8(move out), .None)?
+    geo_raster.Raster.single_band(dem.transform, dem.crs.clone(), move nb)?
+}
+
+priv fn ms_lerp(p0: geo_core.Coord2D, p1: geo_core.Coord2D, v0: f64, v1: f64, level: f64) -> geo_core.Coord2D {
+    let dv = v1 - v0
+    let t = if dv.abs() <= 1e-12 { 0.5 } else { std.f64.clamp((level - v0) / dv, 0.0, 1.0) }
+    geo_core.Coord2D { x: p0.x + t * (p1.x - p0.x), y: p0.y + t * (p1.y - p0.y) }
+}
+
+/// Marching-Squares contour line extraction returning `(elevation, LineString)` segments across `dem`.
+pub fn extract_contours(dem: geo_raster.Raster, interval: f64, base: f64 = 0.0) -> Vec<(f64, geo_geometry.LineString)> fails { geo_core.GeoError } {
+    if !interval.is_finite() || interval <= 0.0 || !base.is_finite() { fail .InvalidArgument }
+    let b = dem.bands[0]
+    let .Some(st) = geo_raster.band_stats(b)? else { return [] }
+    if dem.width < 2 || dem.height < 2 { return [] }
+
+    let k_min = std.f64.ceil((st.min - base) / interval).to_i64()
+    let k_max = std.f64.floor((st.max - base) / interval).to_i64()
+    let out = Vec.new<(f64, geo_geometry.LineString)>()
+
+    let k = k_min
+    while k <= k_max {
+        let level = base + k.to_f64() * interval
+        for r in 0..(dem.height - 1) {
+            for c in 0..(dem.width - 1) {
+                let .Some(v0) = b.get_valid_f64(r, c)? else { continue }
+                let .Some(v1) = b.get_valid_f64(r, c + 1)? else { continue }
+                let .Some(v2) = b.get_valid_f64(r + 1, c + 1)? else { continue }
+                let .Some(v3) = b.get_valid_f64(r + 1, c)? else { continue }
+                let mask: u8 = (if v0 >= level { 1u8 } else { 0u8 })
+                    | (if v1 >= level { 2u8 } else { 0u8 })
+                    | (if v2 >= level { 4u8 } else { 0u8 })
+                    | (if v3 >= level { 8u8 } else { 0u8 })
+                if mask == 0 || mask == 15 { continue }
+
+                let p0 = dem.transform.pixel_center_to_world(c, r)
+                let p1 = dem.transform.pixel_center_to_world(c + 1, r)
+                let p2 = dem.transform.pixel_center_to_world(c + 1, r + 1)
+                let p3 = dem.transform.pixel_center_to_world(c, r + 1)
+                let e_top = ms_lerp(p0, p1, v0, v1, level)
+                let e_rgt = ms_lerp(p1, p2, v1, v2, level)
+                let e_bot = ms_lerp(p3, p2, v3, v2, level)
+                let e_lft = ms_lerp(p0, p3, v0, v3, level)
+
+                let segs = Vec.new<(geo_core.Coord2D, geo_core.Coord2D)>()
+                match mask {
+                    1 | 14 => segs.push((e_lft, e_top))
+                    2 | 13 => segs.push((e_top, e_rgt))
+                    3 | 12 => segs.push((e_lft, e_rgt))
+                    4 | 11 => segs.push((e_rgt, e_bot))
+                    5 => { segs.push((e_lft, e_top)); segs.push((e_rgt, e_bot)) }
+                    6 | 9 => segs.push((e_top, e_bot))
+                    7 | 8 => segs.push((e_lft, e_bot))
+                    10 => { segs.push((e_top, e_rgt)); segs.push((e_lft, e_bot)) }
+                    _ => ()
+                }
+                for si in 0..segs.len() {
+                    let seq = geo_geometry.CoordSeq.from_2d([segs[si].0, segs[si].1])?
+                    out.push((level, geo_geometry.LineString { coords: seq }))
+                }
+            }
+        }
+        k += 1
+    }
+    out
+}

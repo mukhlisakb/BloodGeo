@@ -1,0 +1,546 @@
+namespace geo_analysis
+
+// ============================================================================
+// Phase 8: Advanced Spatial Analytics Engine
+// IDW, Nearest, Ordinary Kriging (Variogram + Gaussian Elimination), Global
+// Moran's I, Local Getis-Ord Gi*, Gaussian KDE, Dijkstra Shortest Path,
+// Raster Cost-Distance, Weighted Overlay (MCDA), and 3D Point Cloud Foundations.
+// ============================================================================
+
+/// Sampled 2D observation `(coord, value)` for spatial interpolation & statistics.
+@derive(Copy, Eq, Show)
+pub struct SamplePoint {
+    pub coord: geo_core.Coord2D
+    pub value: f64
+}
+
+// ============================================================================
+// 1. Interpolation: Nearest-Neighbor, IDW, Ordinary Kriging
+// ============================================================================
+
+/// Inverse Distance Weighting (IDW) interpolation at query point `q` using up to `k` nearest samples.
+pub fn idw_point(samples: [SamplePoint], q: geo_core.Coord2D, power: f64 = 2.0, k: u64 = 12) -> f64 fails { geo_core.GeoError } {
+    if samples.is_empty() || !power.is_finite() || power <= 0.0 || k == 0 { fail .InvalidArgument }
+    let dists = Vec.with_capacity<(f64, f64)>(samples.len())
+    for i in 0..samples.len() {
+        let dx = samples[i].coord.x - q.x
+        let dy = samples[i].coord.y - q.y
+        let d = std.f64.hypot(dx, dy)
+        if d <= 1e-12 { return samples[i].value }
+        dists.push((d, samples[i].value))
+    }
+    dists.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let use_k = std.num.min(k, dists.len())
+    let w_sum: f64 = 0.0
+    let v_sum: f64 = 0.0
+    for i in 0..use_k {
+        let w = 1.0 / std.f64.pow(dists[i].0, power)
+        w_sum += w
+        v_sum += w * dists[i].1
+    }
+    v_sum / w_sum
+}
+
+/// Interpolates a raster grid via IDW using a `geo_index.KdTree` for fast k-NN neighbor lookup.
+pub fn idw_grid(
+    samples: [SamplePoint],
+    width: u64,
+    height: u64,
+    transform: geo_core.AffineTransform,
+    move crs: geo_core.Crs,
+    power: f64 = 2.0,
+    k: u64 = 12,
+) -> geo_raster.Raster fails { geo_core.GeoError } {
+    if samples.is_empty() || width == 0 || height == 0 { fail .InvalidArgument }
+    let pts = Vec.with_capacity<geo_index.PointEntry>(samples.len())
+    for i in 0..samples.len() { pts.push(geo_index.PointEntry { coord: samples[i].coord, id: i }) }
+    let kd = geo_index.KdTree.build(pts.view_of())
+    let use_k = std.num.min(k, samples.len())
+    let out = Vec.with_capacity<f32>(width * height)
+
+    for r in 0..height {
+        for c in 0..width {
+            let q = transform.pixel_center_to_world(c, r)
+            let nbs = kd.nearest_k(q, use_k)
+            let exact: Option<f64> = .None
+            let w_sum: f64 = 0.0
+            let v_sum: f64 = 0.0
+            for j in 0..nbs.len() {
+                if nbs[j].distance_sq <= 1e-24 {
+                    exact = .Some(samples[nbs[j].id].value)
+                    break
+                }
+                let d = std.f64.sqrt(nbs[j].distance_sq)
+                let w = 1.0 / std.f64.pow(d, power)
+                w_sum += w
+                v_sum += w * samples[nbs[j].id].value
+            }
+            out.push((exact ?? (v_sum / w_sum)).to_f32())
+        }
+    }
+    let band = geo_raster.RasterBand.from_f32(1, width, height, move out, .Float(-9999.0))?
+    geo_raster.Raster.single_band(transform, move crs, move band)?
+}
+
+/// Parametric variogram model for Ordinary Kriging.
+@derive(Copy, Eq, Show)
+pub enum VariogramKind {
+    Spherical
+    Exponential
+    Gaussian
+}
+
+@derive(Copy, Eq, Show)
+pub struct VariogramModel {
+    pub kind: VariogramKind
+    pub nugget: f64
+    pub sill: f64
+    pub range: f64
+}
+
+pub fn VariogramModel.semivariance(m: VariogramModel, h: f64) -> f64 {
+    if h <= 1e-12 { return 0.0 }
+    let psill = std.f64.max(0.0, m.sill - m.nugget)
+    let r = std.f64.max(1e-12, m.range)
+    match m.kind {
+        .Spherical => {
+            if h >= r {
+                m.nugget + psill
+            } else {
+                let u = h / r
+                m.nugget + psill * (1.5 * u - 0.5 * u * u * u)
+            }
+        }
+        .Exponential => m.nugget + psill * (1.0 - std.f64.exp(-3.0 * h / r))
+        .Gaussian => {
+            let u = h / r
+            m.nugget + psill * (1.0 - std.f64.exp(-3.0 * u * u))
+        }
+    }
+}
+
+/// Partial-pivoting Gaussian elimination solving `A * x = b` for dense `n x n` matrix.
+priv fn solve_linear_system(n: u64, mut a: Vec<f64>, mut b: Vec<f64>) -> Vec<f64> fails { geo_core.GeoError } {
+    for col in 0..n {
+        let piv = col
+        let max_v = a[col * n + col].abs()
+        for row in (col + 1)..n {
+            let v = a[row * n + col].abs()
+            if v > max_v { max_v = v; piv = row }
+        }
+        if max_v <= 1e-14 { fail .SingularTransform }
+        if piv != col {
+            for k in col..n {
+                let tmp = a[col * n + k]
+                a[col * n + k] = a[piv * n + k]
+                a[piv * n + k] = tmp
+            }
+            let tb = b[col]; b[col] = b[piv]; b[piv] = tb
+        }
+        let diag = a[col * n + col]
+        for row in (col + 1)..n {
+            let factor = a[row * n + col] / diag
+            if factor == 0.0 { continue }
+            for k in col..n {
+                a[row * n + k] -= factor * a[col * n + k]
+            }
+            b[row] -= factor * b[col]
+        }
+    }
+    let x = Vec.filled<f64>(n, 0.0)
+    loop (rem: u64 = n) {
+        if rem == 0 { break }
+        let i = rem - 1
+        let sum = b[i]
+        for k in (i + 1)..n { sum -= a[i * n + k] * x[k] }
+        x[i] = sum / a[i * n + i]
+        continue(i)
+    }
+    x
+}
+
+/// Ordinary Kriging estimate returning `(predicted_value, kriging_variance)` at `q`.
+pub fn ordinary_kriging_point(samples: [SamplePoint], q: geo_core.Coord2D, model: VariogramModel) -> (f64, f64) fails { geo_core.GeoError } {
+    let m = samples.len()
+    if m < 2 { fail .InvalidArgument }
+    for i in 0..m {
+        if std.f64.hypot(samples[i].coord.x - q.x, samples[i].coord.y - q.y) <= 1e-12 {
+            return (samples[i].value, 0.0)
+        }
+    }
+    let n = m + 1
+    let mat = Vec.filled<f64>(n * n, 0.0)
+    let rhs = Vec.filled<f64>(n, 0.0)
+    for i in 0..m {
+        for j in 0..m {
+            let h = std.f64.hypot(samples[i].coord.x - samples[j].coord.x, samples[i].coord.y - samples[j].coord.y)
+            mat[i * n + j] = model.semivariance(h)
+        }
+        mat[i * n + m] = 1.0
+        mat[m * n + i] = 1.0
+        let hq = std.f64.hypot(samples[i].coord.x - q.x, samples[i].coord.y - q.y)
+        rhs[i] = model.semivariance(hq)
+    }
+    mat[m * n + m] = 0.0
+    rhs[m] = 1.0
+
+    let weights = solve_linear_system(n, mut mat, mut rhs)?
+    let est: f64 = 0.0
+    let var_k: f64 = weights[m]
+    for i in 0..m {
+        est += weights[i] * samples[i].value
+        let hq = std.f64.hypot(samples[i].coord.x - q.x, samples[i].coord.y - q.y)
+        var_k += weights[i] * model.semivariance(hq)
+    }
+    (est, std.f64.max(0.0, var_k))
+}
+
+// ============================================================================
+// 2. Spatial Autocorrelation: Global Moran's I, Local Getis-Ord Gi*, Gaussian KDE
+// ============================================================================
+
+/// Computes Global Moran's I using inverse-distance spatial weights within `bandwidth`.
+pub fn morans_i(samples: [SamplePoint], bandwidth: f64) -> f64 fails { geo_core.GeoError } {
+    let n = samples.len()
+    if n < 3 || !bandwidth.is_finite() || bandwidth <= 0.0 { fail .InvalidArgument }
+    let mean: f64 = 0.0
+    for i in 0..n { mean += samples[i].value }
+    mean /= n.to_f64()
+
+    let denom: f64 = 0.0
+    for i in 0..n {
+        let d = samples[i].value - mean
+        denom += d * d
+    }
+    if denom <= 1e-18 { fail .DivisionByZero }
+
+    let num: f64 = 0.0
+    let s0: f64 = 0.0
+    for i in 0..n {
+        let zi = samples[i].value - mean
+        for j in 0..n {
+            if i == j { continue }
+            let dist = std.f64.hypot(samples[i].coord.x - samples[j].coord.x, samples[i].coord.y - samples[j].coord.y)
+            if dist <= bandwidth && dist > 0.0 {
+                let w = 1.0 / dist
+                s0 += w
+                num += w * zi * (samples[j].value - mean)
+            }
+        }
+    }
+    if s0 <= 1e-18 { return 0.0 }
+    (n.to_f64() / s0) * (num / denom)
+}
+
+/// Computes Local Getis-Ord `Gi*` Z-scores (hotspot > +1.96, coldspot < -1.96) with binary neighborhood `<= bandwidth`.
+pub fn getis_ord_gi_star(samples: [SamplePoint], bandwidth: f64) -> Vec<f64> fails { geo_core.GeoError } {
+    let n = samples.len()
+    if n < 3 || !bandwidth.is_finite() || bandwidth <= 0.0 { fail .InvalidArgument }
+    let nf = n.to_f64()
+    let sum_x: f64 = 0.0
+    let sum_x2: f64 = 0.0
+    for i in 0..n {
+        sum_x += samples[i].value
+        sum_x2 += samples[i].value * samples[i].value
+    }
+    let xbar = sum_x / nf
+    let s_std = std.f64.sqrt(std.f64.max(0.0, sum_x2 / nf - xbar * xbar))
+    if s_std <= 1e-14 { fail .DivisionByZero }
+
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let wx: f64 = 0.0
+        let sw: f64 = 0.0
+        let sw2: f64 = 0.0
+        for j in 0..n {
+            let d = std.f64.hypot(samples[i].coord.x - samples[j].coord.x, samples[i].coord.y - samples[j].coord.y)
+            if d <= bandwidth {
+                wx += samples[j].value
+                sw += 1.0
+                sw2 += 1.0
+            }
+        }
+        let num = wx - xbar * sw
+        let den = s_std * std.f64.sqrt(std.f64.max(1e-18, (nf * sw2 - sw * sw) / (nf - 1.0)))
+        out.push(num / den)
+    }
+    out
+}
+
+/// 2D isotropic Gaussian Kernel Density Estimation over a target raster grid.
+pub fn kde_grid(
+    points: [geo_core.Coord2D],
+    bandwidth: f64,
+    width: u64,
+    height: u64,
+    transform: geo_core.AffineTransform,
+    move crs: geo_core.Crs,
+) -> geo_raster.Raster fails { geo_core.GeoError } {
+    if points.is_empty() || !bandwidth.is_finite() || bandwidth <= 0.0 || width == 0 || height == 0 {
+        fail .InvalidArgument
+    }
+    let inv_2h2 = 0.5 / (bandwidth * bandwidth)
+    let norm = 1.0 / (points.len().to_f64() * std.f64.TAU * bandwidth * bandwidth)
+    let out = Vec.with_capacity<f32>(width * height)
+    for r in 0..height {
+        for c in 0..width {
+            let q = transform.pixel_center_to_world(c, r)
+            let acc: f64 = 0.0
+            for i in 0..points.len() {
+                let dx = q.x - points[i].x
+                let dy = q.y - points[i].y
+                acc += std.f64.exp(-(dx * dx + dy * dy) * inv_2h2)
+            }
+            out.push((acc * norm).to_f32())
+        }
+    }
+    let band = geo_raster.RasterBand.from_f32(1, width, height, move out, .Float(-9999.0))?
+    geo_raster.Raster.single_band(transform, move crs, move band)?
+}
+
+// ============================================================================
+// 3. Network Shortest Path (Dijkstra), Cost-Distance & Weighted Overlay (MCDA)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct GraphEdge {
+    pub to: u64
+    pub weight: f64
+}
+
+pub struct WeightedGraph {
+    priv adj: Vec<Vec<GraphEdge>>
+}
+
+pub fn WeightedGraph.new(num_nodes: u64) -> WeightedGraph {
+    let adj = Vec.with_capacity<Vec<GraphEdge>>(num_nodes)
+    for _i in 0..num_nodes { adj.push(Vec.new<GraphEdge>()) }
+    WeightedGraph { adj }
+}
+
+pub fn WeightedGraph.add_edge(mut g: WeightedGraph, from: u64, to: u64, weight: f64) -> () fails { geo_core.GeoError } {
+    if from >= g.adj.len() || to >= g.adj.len() { fail .OutOfBounds }
+    if !weight.is_finite() || weight < 0.0 { fail .InvalidArgument }
+    g.adj[from].push(GraphEdge { to, weight })
+}
+
+@derive(Copy)
+priv struct DijkNode {
+    dist: f64
+    id: u64
+}
+
+priv fn dijk_push(mut h: Vec<DijkNode>, item: DijkNode) {
+    h.push(item)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if h[i].dist < h[p].dist {
+            let tmp = h[i]; h[i] = h[p]; h[p] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn dijk_pop(mut h: Vec<DijkNode>) -> Option<DijkNode> {
+    let n = h.len()
+    if n == 0 { return .None }
+    let top = h[0]
+    let last = h[n - 1]
+    h.truncate(n - 1)
+    let nn = h.len()
+    if nn > 0 {
+        h[0] = last
+        let i: u64 = 0
+        while true {
+            let l = 2 * i + 1
+            let r = 2 * i + 2
+            let best = i
+            if l < nn && h[l].dist < h[best].dist { best = l }
+            if r < nn && h[r].dist < h[best].dist { best = r }
+            if best == i { break }
+            let tmp = h[i]; h[i] = h[best]; h[best] = tmp
+            i = best
+        }
+    }
+    .Some(top)
+}
+
+/// Exact Dijkstra shortest path returning `Option<(total_cost, path_node_ids)>`.
+pub fn dijkstra_shortest_path(g: WeightedGraph, src: u64, dst: u64) -> Option<(f64, Vec<u64>)> fails { geo_core.GeoError } {
+    let n = g.adj.len()
+    if src >= n || dst >= n { fail .OutOfBounds }
+    let dist = Vec.filled<f64>(n, std.f64.INFINITY)
+    let prev = Vec.filled<i64>(n, -1)
+    dist[src] = 0.0
+    let pq = Vec.with_capacity<DijkNode>(n)
+    dijk_push(mut pq, DijkNode { dist: 0.0, id: src })
+
+    while dijk_pop(mut pq) is .Some(cur) {
+        if cur.dist > dist[cur.id] { continue }
+        if cur.id == dst { break }
+        for k in 0..g.adj[cur.id].len() {
+            let e = g.adj[cur.id][k]
+            let nd = cur.dist + e.weight
+            if nd < dist[e.to] {
+                dist[e.to] = nd
+                prev[e.to] = cur.id.to_i64()
+                dijk_push(mut pq, DijkNode { dist: nd, id: e.to })
+            }
+        }
+    }
+    if !dist[dst].is_finite() { return .None }
+    let rev = Vec.new<u64>()
+    let cur = dst.to_i64()
+    while cur >= 0 {
+        rev.push(cur.to_u64())
+        cur = prev[cur.to_u64()]
+    }
+    let path = Vec.with_capacity<u64>(rev.len())
+    loop (rem: u64 = rev.len()) {
+        if rem == 0 { break }
+        path.push(rev[rem - 1])
+        continue(rem - 1)
+    }
+    .Some((dist[dst], path))
+}
+
+/// Accumulated cost-distance raster over a positive friction surface from one or more source cells `(row, col)`.
+pub fn cost_distance(friction: geo_raster.Raster, sources: [(u64, u64)]) -> geo_raster.Raster fails { geo_core.GeoError } {
+    if sources.is_empty() { fail .InvalidArgument }
+    let b = friction.bands[0]
+    let w = friction.width
+    let h = friction.height
+    let n = w * h
+    let cell = 0.5 * (friction.transform.a.abs() + friction.transform.e.abs())
+    let dist = Vec.filled<f64>(n, std.f64.INFINITY)
+    let pq = Vec.with_capacity<DijkNode>(n / 4 + 8)
+
+    for s in 0..sources.len() {
+        let (sr, sc) = sources[s]
+        if sr >= h || sc >= w { fail .OutOfBounds }
+        let idx = sr * w + sc
+        dist[idx] = 0.0
+        dijk_push(mut pq, DijkNode { dist: 0.0, id: idx })
+    }
+
+    let drs: [i64; 8] = [0, 1, 1, 1, 0, -1, -1, -1]
+    let dcs: [i64; 8] = [1, 1, 0, -1, -1, -1, 0, 1]
+    let lens: [f64; 8] = [1.0, 1.4142135623730951, 1.0, 1.4142135623730951, 1.0, 1.4142135623730951, 1.0, 1.4142135623730951]
+
+    while dijk_pop(mut pq) is .Some(cur) {
+        if cur.dist > dist[cur.id] { continue }
+        let r = cur.id / w
+        let c = cur.id % w
+        let .Some(f_cur) = b.get_valid_f64(r, c)? else { continue }
+        if f_cur <= 0.0 { continue }
+        for k in 0..8 {
+            let nr_i = r.to_i64() + drs[k]
+            let nc_i = c.to_i64() + dcs[k]
+            if nr_i < 0 || nc_i < 0 || nr_i >= h.to_i64() || nc_i >= w.to_i64() { continue }
+            let nr = nr_i.to_u64()
+            let nc = nc_i.to_u64()
+            let .Some(f_nb) = b.get_valid_f64(nr, nc)? else { continue }
+            if f_nb <= 0.0 { continue }
+            let step_cost = 0.5 * (f_cur + f_nb) * cell * lens[k]
+            let nidx = nr * w + nc
+            let nd = cur.dist + step_cost
+            if nd < dist[nidx] {
+                dist[nidx] = nd
+                dijk_push(mut pq, DijkNode { dist: nd, id: nidx })
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for i in 0..n {
+        if dist[i].is_finite() {
+            out.push(dist[i].to_f32())
+        } else {
+            mask.set_valid(i, false)?
+            out.push(-9999.0f32)
+        }
+    }
+    let nb = geo_raster.RasterBand.from_f32(1, w, h, move out, .Float(-9999.0))?
+    geo_raster.Raster.single_band(friction.transform, friction.crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}
+
+/// Multicriteria Spatial Weighted Overlay (`sum(w_i * band_i) / sum(w_i)`), strictly verifying aligned rasters.
+pub fn weighted_overlay(rasters: [geo_raster.Raster], weights: [f64]) -> geo_raster.Raster fails { geo_core.GeoError } {
+    if rasters.is_empty() || rasters.len() != weights.len() { fail .InvalidArgument }
+    let w_total: f64 = 0.0
+    for i in 0..weights.len() {
+        if !weights[i].is_finite() || weights[i] < 0.0 { fail .InvalidArgument }
+        w_total += weights[i]
+    }
+    if w_total <= 0.0 { fail .InvalidArgument }
+    for i in 1..rasters.len() {
+        if !geo_raster.Raster.grid_matches(rasters[0], rasters[i]) { fail .GridMismatch }
+    }
+    let w = rasters[0].width
+    let h = rasters[0].height
+    let n = w * h
+    let out = Vec.with_capacity<f32>(n)
+    let mask = geo_core.ValidityMask.all_valid(n)
+    for idx in 0..n {
+        let ok = for k in 0..rasters.len() {
+            if !rasters[k].bands[0].is_valid_at(idx)? { break false }
+        } else {
+            true
+        }
+        if !ok {
+            mask.set_valid(idx, false)?
+            out.push(-9999.0f32)
+        } else {
+            let acc: f64 = 0.0
+            for k in 0..rasters.len() {
+                acc += weights[k] * rasters[k].bands[0].data.get_f64(idx)?
+            }
+            out.push((acc / w_total).to_f32())
+        }
+    }
+    let nb = geo_raster.RasterBand.from_f32(1, w, h, move out, .Float(-9999.0))?
+    geo_raster.Raster.single_band(rasters[0].transform, rasters[0].crs.clone(), geo_raster.RasterBand { mask: .Some(mask), ..nb })?
+}
+
+// ============================================================================
+// 4. Point Cloud Foundations (Voxel Grid Downsampling & Elevation Filtering)
+// ============================================================================
+
+pub struct PointCloud3D {
+    pub points: Vec<geo_core.Coord3D>
+}
+
+/// Voxel-grid centroid downsampling of a 3D point cloud at cubic resolution `voxel_size`.
+pub fn PointCloud3D.voxel_downsample(pc: PointCloud3D, voxel_size: f64) -> PointCloud3D fails { geo_core.GeoError } {
+    if !voxel_size.is_finite() || voxel_size <= 0.0 { fail .InvalidArgument }
+    if pc.points.is_empty() { return PointCloud3D { points: [] } }
+
+    let keyed = Vec.with_capacity<(i64, i64, i64, geo_core.Coord3D)>(pc.points.len())
+    for i in 0..pc.points.len() {
+        let p = pc.points[i]
+        let vx = std.f64.floor(p.x / voxel_size).to_i64()
+        let vy = std.f64.floor(p.y / voxel_size).to_i64()
+        let vz = std.f64.floor(p.z / voxel_size).to_i64()
+        keyed.push((vx, vy, vz, p))
+    }
+    keyed.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    let out = Vec.new<geo_core.Coord3D>()
+    let i: u64 = 0
+    while i < keyed.len() {
+        let (kx, ky, kz, _) = keyed[i]
+        let sx = 0.0; let sy = 0.0; let sz = 0.0; let cnt: u64 = 0
+        while i < keyed.len() && keyed[i].0 == kx && keyed[i].1 == ky && keyed[i].2 == kz {
+            sx += keyed[i].3.x; sy += keyed[i].3.y; sz += keyed[i].3.z; cnt += 1
+            i += 1
+        }
+        let inv = 1.0 / cnt.to_f64()
+        out.push(geo_core.Coord3D { x: sx * inv, y: sy * inv, z: sz * inv })
+    }
+    PointCloud3D { points: out }
+}

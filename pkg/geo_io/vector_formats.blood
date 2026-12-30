@@ -1,0 +1,184 @@
+namespace geo_io
+
+// ============================================================================
+// Phase 7: RFC 8142 GeoJSON Text Sequences (.geojsonl), OGC KML & GPX 1.1
+// ============================================================================
+
+/// Serializes a `FeatureCollection` as RFC 8142 GeoJSON Text Sequence (1 Feature per line, optional RS 0x1E).
+pub fn to_geojson_seq(fc: geo_vector.FeatureCollection, use_rs: bool = false) -> str {
+    let out = std.bytes.Bytes.with_capacity(fc.features.len() * 128 + 16)
+    for i in 0..fc.features.len() {
+        if use_rs { out.push_byte(0x1E) }
+        let single = geo_vector.FeatureCollection.new(fc.crs.clone())
+        single.push(fc.features[i].clone())
+        // Serialize single feature via GeoJSON Feature wrapper
+        let full = to_geojson(single)
+        // Extract inside `"features":[ ... ]}`
+        if (try full.find("\"features\":[")) is .Ok(pos) {
+            let start = pos + 12
+            let end = full.len() - 2
+            if end > start {
+                out.push_str(full[start..end])
+                out.push_byte('\n')
+            }
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+/// Parses RFC 8142 GeoJSON Text Sequence (newline-delimited GeoJSON Features, tolerating optional 0x1E RS).
+pub fn from_geojson_seq(text: str, limits: geo_core.ParseLimits) -> geo_vector.FeatureCollection fails { IoError } {
+    let fc = geo_vector.FeatureCollection.new(geo_core.Crs.wgs84())
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let raw_line = lines[i].trim()
+        if raw_line.is_empty() { continue }
+        let bytes: [u8] = raw_line
+        let line = if bytes[0] == 0x1E { raw_line[1..raw_line.len()].trim() } else { raw_line }
+        if line.is_empty() { continue }
+        let sub = from_geojson(line, limits)?
+        for k in 0..sub.features.len() {
+            fc.push(sub.features[k].clone())
+        }
+    }
+    fc
+}
+
+// ============================================================================
+// GPX 1.1 (Waypoints & Tracks)
+// ============================================================================
+
+/// Serializes Point (`<wpt>`) and LineString (`<trk>`) features into GPX 1.1 XML.
+pub fn to_gpx(fc: geo_vector.FeatureCollection) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<gpx version=\"1.1\" creator=\"BloodGeo\">\n")
+    for i in 0..fc.features.len() {
+        let f = fc.features[i]
+        let name_s = match f.get_prop_cloned("name") {
+            .Some(.Str(s)) => s
+            _ => "feature-$i"
+        }
+        match f.geometry {
+            .Some(.Point(p)) => {
+                if p.coord is .Some(c) {
+                    out.push_str("  <wpt lat=\"${c.y}\" lon=\"${c.x}\"><name>$name_s</name></wpt>\n")
+                }
+            }
+            .Some(.LineString(ls)) => {
+                out.push_str("  <trk><name>$name_s</name><trkseg>\n")
+                for k in 0..ls.coords.len() {
+                    let pt = ls.coords.at_2d_fast(k)
+                    out.push_str("    <trkpt lat=\"${pt.y}\" lon=\"${pt.x}\"/>\n")
+                }
+                out.push_str("  </trkseg></trk>\n")
+            }
+            _ => ()
+        }
+    }
+    out.push_str("</gpx>\n")
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn extract_xml_attr(tag: str, attr: str) -> Option<str> {
+    let pat = "$attr=\""
+    let .Ok(idx) = try tag.find(pat) else { return .None }
+    let start = idx + pat.len()
+    let rest = tag[start..tag.len()]
+    let .Ok(end_rel) = try rest.find("\"") else { return .None }
+    .Some(rest[0..end_rel].clone())
+}
+
+/// Parses GPX `<wpt>` waypoints and `<trkpt>` track segments into a WGS84 `FeatureCollection`.
+pub fn from_gpx(xml: str, limits: geo_core.ParseLimits) -> geo_vector.FeatureCollection fails { IoError } {
+    if xml.len() > limits.max_in_memory_bytes { fail .LimitExceeded }
+    let fc = geo_vector.FeatureCollection.new(geo_core.Crs.wgs84())
+    let trk_pts = Vec.new<geo_core.Coord2D>()
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let rest = xml[pos..xml.len()]
+        let .Ok(lt) = try rest.find("<") else { break }
+        let tag_start = pos + lt
+        let after = xml[tag_start..xml.len()]
+        let .Ok(gt) = try after.find(">") else { break }
+        let tag = xml[tag_start..(tag_start + gt + 1)].clone()
+        if tag.starts_with("<wpt ") {
+            if extract_xml_attr(tag, "lat") is .Some(la_s) && extract_xml_attr(tag, "lon") is .Some(lo_s) {
+                let lat = try { std.num.parse_f64(la_s)? } catch { _ => fail .ParseError }
+                let lon = try { std.num.parse_f64(lo_s)? } catch { _ => fail .ParseError }
+                let pt = try { geo_geometry.Geometry.point(lon, lat)? } catch { e => fail .Geo(e) }
+                fc.push(geo_vector.Feature.new(.Some(move pt)))
+            }
+        } else if tag.starts_with("<trkpt ") {
+            if extract_xml_attr(tag, "lat") is .Some(la_s) && extract_xml_attr(tag, "lon") is .Some(lo_s) {
+                let lat = try { std.num.parse_f64(la_s)? } catch { _ => fail .ParseError }
+                let lon = try { std.num.parse_f64(lo_s)? } catch { _ => fail .ParseError }
+                if trk_pts.len() >= limits.max_vertices_per_geometry { fail .LimitExceeded }
+                trk_pts.push(geo_core.Coord2D { x: lon, y: lat })
+            }
+        } else if tag.starts_with("</trkseg>") && trk_pts.len() >= 2 {
+            let ls = try { geo_geometry.Geometry.linestring_2d(trk_pts.view_of())? } catch { e => fail .Geo(e) }
+            fc.push(geo_vector.Feature.new(.Some(move ls)))
+            trk_pts.clear()
+        }
+        pos = tag_start + gt + 1
+    }
+    fc
+}
+
+// ============================================================================
+// OGC KML 2.2 (Placemark Point, LineString, Polygon)
+// ============================================================================
+
+/// Serializes Point, LineString, and Polygon features to OGC KML 2.2 XML.
+pub fn to_kml(fc: geo_vector.FeatureCollection) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<kml xmlns=\"http://www.opengis.net/kml/2.2\"><Document>\n")
+    for i in 0..fc.features.len() {
+        let f = fc.features[i]
+        let name_s = match f.get_prop_cloned("name") {
+            .Some(.Str(s)) => s
+            _ => "placemark-$i"
+        }
+        match f.geometry {
+            .Some(.Point(p)) => {
+                if p.coord is .Some(c) {
+                    out.push_str("  <Placemark><name>$name_s</name><Point><coordinates>${c.x},${c.y}</coordinates></Point></Placemark>\n")
+                }
+            }
+            .Some(.LineString(ls)) => {
+                out.push_str("  <Placemark><name>$name_s</name><LineString><coordinates>")
+                for k in 0..ls.coords.len() {
+                    if k > 0 { out.push_byte(' ') }
+                    let pt = ls.coords.at_2d_fast(k)
+                    out.push_str("${pt.x},${pt.y}")
+                }
+                out.push_str("</coordinates></LineString></Placemark>\n")
+            }
+            .Some(.Polygon(poly)) => {
+                if !poly.is_empty() {
+                    out.push_str("  <Placemark><name>$name_s</name><Polygon><outerBoundaryIs><LinearRing><coordinates>")
+                    for k in 0..poly.exterior.coords.len() {
+                        if k > 0 { out.push_byte(' ') }
+                        let pt = poly.exterior.coords.at_2d_fast(k)
+                        out.push_str("${pt.x},${pt.y}")
+                    }
+                    out.push_str("</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>\n")
+                }
+            }
+            _ => ()
+        }
+    }
+    out.push_str("</Document></kml>\n")
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}

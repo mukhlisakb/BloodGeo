@@ -1,0 +1,422 @@
+namespace geo_io
+
+// ============================================================================
+// Phase 7: Native ESRI Shapefile (.shp + .shx + .dbf) Encoder & Decoder
+// Supports Point (1), PolyLine (3), Polygon (5), MultiPoint (8), plus dBASE III+ attributes.
+// ============================================================================
+
+const SHP_NULL: u32 = 0
+const SHP_POINT: u32 = 1
+const SHP_POLYLINE: u32 = 3
+const SHP_POLYGON: u32 = 5
+const SHP_MULTIPOINT: u32 = 8
+
+/// In-memory bundle of the 3 mandatory ESRI Shapefile component byte streams.
+pub struct ShapefileBundle {
+    pub shp: Vec<u8>
+    pub shx: Vec<u8>
+    pub dbf: Vec<u8>
+}
+
+priv fn shp_read_u32_be(raw: [u8], off: u64) -> u32 fails { IoError } {
+    let s = checked_slice(raw, off, 4)?
+    (s[0].to_u32() << 24) | (s[1].to_u32() << 16) | (s[2].to_u32() << 8) | s[3].to_u32()
+}
+
+priv fn shp_read_u32_le(raw: [u8], off: u64) -> u32 fails { IoError } {
+    let s = checked_slice(raw, off, 4)?
+    s[0].to_u32() | (s[1].to_u32() << 8) | (s[2].to_u32() << 16) | (s[3].to_u32() << 24)
+}
+
+priv fn shp_read_f64_le(raw: [u8], off: u64) -> f64 fails { IoError } {
+    read_f64_end(raw, off, true)?
+}
+
+priv fn write_shp_header(mut out: std.bytes.Bytes, file_len_words: u32, shape_type: u32, bb: geo_core.BBox) {
+    out.push_u32_be(9994) // File code
+    for _i in 0..5 { out.push_u32_be(0) } // Unused
+    out.push_u32_be(file_len_words)
+    out.push_u32_le(1000) // Version
+    out.push_u32_le(shape_type)
+    out.push_u64_le(bb.min_x.to_bits())
+    out.push_u64_le(bb.min_y.to_bits())
+    out.push_u64_le(bb.max_x.to_bits())
+    out.push_u64_le(bb.max_y.to_bits())
+    // Zmin, Zmax, Mmin, Mmax = 0.0
+    for _i in 0..4 { out.push_u64_le(0) }
+}
+
+priv fn encode_dbf(fc: geo_vector.FeatureCollection) -> Vec<u8> {
+    // Collect unique property names (up to 32 fields, truncated to 10-char DBF field names)
+    let col_names = Vec.new<str>()
+    for i in 0..fc.features.len() {
+        let keys = fc.features[i].prop_keys()
+        for k in 0..keys.len() {
+            if !col_names.contains(keys[k]) && col_names.len() < 32 {
+                col_names.push(keys[k].clone())
+            }
+        }
+    }
+    let n_fields = col_names.len()
+    let field_width: u8 = 32
+    let header_len = (32 + n_fields * 32 + 1).to_u16()
+    let rec_len = (1 + n_fields * field_width.to_u64()).to_u16()
+
+    let out = std.bytes.Bytes.with_capacity(header_len.to_u64() + fc.features.len() * rec_len.to_u64() + 1)
+    out.push_byte(3) // dBASE III+
+    out.push_byte(126); out.push_byte(12); out.push_byte(30) // YY MM DD
+    out.push_u32_le(fc.features.len().to_u32())
+    out.push_u16_le(header_len)
+    out.push_u16_le(rec_len)
+    for _i in 0..20 { out.push_byte(0) }
+
+    // 32-byte field descriptors
+    for f in 0..n_fields {
+        let nb: [u8] = col_names[f]
+        for k in 0..11 {
+            out.push_byte(if k < nb.len() && k < 10 { nb[k] } else { 0 })
+        }
+        out.push_byte('C') // Character field (losslessly holds string/number/bool)
+        out.push_u32_le(0)
+        out.push_byte(field_width)
+        out.push_byte(0)
+        for _i in 0..14 { out.push_byte(0) }
+    }
+    out.push_byte(0x0D) // Header terminator
+
+    // Records
+    for i in 0..fc.features.len() {
+        out.push_byte(' ') // Active record flag
+        for f in 0..n_fields {
+            let val_str = match fc.features[i].get_prop_cloned(col_names[f]) {
+                .Some(.Str(s)) => s
+                .Some(.Int(n)) => "$n"
+                .Some(.Float(x)) => "$x"
+                .Some(.Bool(b)) => if b { "true" } else { "false" }
+                _ => ""
+            }
+            let vb: [u8] = val_str
+            for k in 0..field_width.to_u64() {
+                out.push_byte(if k < vb.len() { vb[k] } else { ' ' })
+            }
+        }
+    }
+    out.push_byte(0x1A) // EOF marker
+    out.into_vec()
+}
+
+/// Encodes a homogeneous `geo_vector.FeatureCollection` (Point, LineString, Polygon, or MultiPoint)
+/// into native ESRI Shapefile `.shp`, `.shx`, and `.dbf` byte streams.
+pub fn encode_shapefile(fc: geo_vector.FeatureCollection) -> ShapefileBundle fails { IoError } {
+    let shape_type = SHP_NULL
+    for i in 0..fc.features.len() {
+        if fc.features[i].geometry is .Some(g) {
+            shape_type = match g {
+                .Point(_) => SHP_POINT
+                .LineString(_) | .MultiLineString(_) => SHP_POLYLINE
+                .Polygon(_) | .MultiPolygon(_) => SHP_POLYGON
+                .MultiPoint(_) => SHP_MULTIPOINT
+                _ => fail .UnsupportedFormat
+            }
+            break
+        }
+    }
+    let bb = fc.bbox ?? geo_core.BBox { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
+
+    let rec_blobs = Vec.with_capacity<Vec<u8>>(fc.features.len())
+    for i in 0..fc.features.len() {
+        let rb = std.bytes.Bytes.with_capacity(64)
+        match fc.features[i].geometry {
+            .None => rb.push_u32_le(SHP_NULL)
+            .Some(.Point(p)) => {
+                if p.coord is .Some(c) {
+                    rb.push_u32_le(SHP_POINT)
+                    rb.push_u64_le(c.x.to_bits())
+                    rb.push_u64_le(c.y.to_bits())
+                } else {
+                    rb.push_u32_le(SHP_NULL)
+                }
+            }
+            .Some(.MultiPoint(mp)) => {
+                let np = mp.coords.len()
+                let gbb = mp.coords.bbox() ?? bb
+                rb.push_u32_le(SHP_MULTIPOINT)
+                rb.push_u64_le(gbb.min_x.to_bits()); rb.push_u64_le(gbb.min_y.to_bits())
+                rb.push_u64_le(gbb.max_x.to_bits()); rb.push_u64_le(gbb.max_y.to_bits())
+                rb.push_u32_le(np.to_u32())
+                for k in 0..np {
+                    let pt = mp.coords.at_2d_fast(k)
+                    rb.push_u64_le(pt.x.to_bits()); rb.push_u64_le(pt.y.to_bits())
+                }
+            }
+            .Some(.LineString(ls)) => {
+                let np = ls.coords.len()
+                let gbb = ls.coords.bbox() ?? bb
+                rb.push_u32_le(SHP_POLYLINE)
+                rb.push_u64_le(gbb.min_x.to_bits()); rb.push_u64_le(gbb.min_y.to_bits())
+                rb.push_u64_le(gbb.max_x.to_bits()); rb.push_u64_le(gbb.max_y.to_bits())
+                rb.push_u32_le(1) // 1 part
+                rb.push_u32_le(np.to_u32())
+                rb.push_u32_le(0) // part 0 start
+                for k in 0..np {
+                    let pt = ls.coords.at_2d_fast(k)
+                    rb.push_u64_le(pt.x.to_bits()); rb.push_u64_le(pt.y.to_bits())
+                }
+            }
+            .Some(.Polygon(poly)) => {
+                // ESRI Shapefile convention: exterior ring CW, hole rings CCW
+                let op = geo_geometry.orient_polygon(poly, false)
+                let n_parts = 1 + op.holes.len()
+                let total_pts = op.exterior.coords.len()
+                for h in 0..op.holes.len() { total_pts += op.holes[h].coords.len() }
+                let gbb = op.exterior.coords.bbox() ?? bb
+                rb.push_u32_le(SHP_POLYGON)
+                rb.push_u64_le(gbb.min_x.to_bits()); rb.push_u64_le(gbb.min_y.to_bits())
+                rb.push_u64_le(gbb.max_x.to_bits()); rb.push_u64_le(gbb.max_y.to_bits())
+                rb.push_u32_le(n_parts.to_u32())
+                rb.push_u32_le(total_pts.to_u32())
+                let running: u32 = 0
+                rb.push_u32_le(0)
+                running += op.exterior.coords.len().to_u32()
+                for h in 0..op.holes.len() {
+                    rb.push_u32_le(running)
+                    running += op.holes[h].coords.len().to_u32()
+                }
+                for k in 0..op.exterior.coords.len() {
+                    let pt = op.exterior.coords.at_2d_fast(k)
+                    rb.push_u64_le(pt.x.to_bits()); rb.push_u64_le(pt.y.to_bits())
+                }
+                for h in 0..op.holes.len() {
+                    for k in 0..op.holes[h].coords.len() {
+                        let pt = op.holes[h].coords.at_2d_fast(k)
+                        rb.push_u64_le(pt.x.to_bits()); rb.push_u64_le(pt.y.to_bits())
+                    }
+                }
+            }
+            _ => fail .UnsupportedFormat
+        }
+        rec_blobs.push(rb.into_vec())
+    }
+
+    let shp_total_bytes: u64 = 100
+    for i in 0..rec_blobs.len() { shp_total_bytes += 8 + rec_blobs[i].len() }
+    let shx_total_bytes: u64 = 100 + rec_blobs.len() * 8
+
+    let shp = std.bytes.Bytes.with_capacity(shp_total_bytes)
+    let shx = std.bytes.Bytes.with_capacity(shx_total_bytes)
+    write_shp_header(mut shp, (shp_total_bytes / 2).to_u32(), shape_type, bb)
+    write_shp_header(mut shx, (shx_total_bytes / 2).to_u32(), shape_type, bb)
+
+    for i in 0..rec_blobs.len() {
+        let rec_off_words = (shp.len() / 2).to_u32()
+        let content_words = (rec_blobs[i].len() / 2).to_u32()
+        shx.push_u32_be(rec_off_words)
+        shx.push_u32_be(content_words)
+        shp.push_u32_be((i + 1).to_u32())
+        shp.push_u32_be(content_words)
+        shp.push_bytes(rec_blobs[i].view_of())
+    }
+
+    ShapefileBundle {
+        shp: shp.into_vec()
+        shx: shx.into_vec()
+        dbf: encode_dbf(fc)
+    }
+}
+
+priv fn decode_dbf_records(dbf: [u8], limits: geo_core.ParseLimits) -> (Vec<str>, Vec<Vec<str>>) fails { IoError } {
+    if dbf.len() < 33 { return ([], []) }
+    let n_recs = shp_read_u32_le(dbf, 4)?.to_u64()
+    let header_len = read_u16_end(dbf, 8, true)?.to_u64()
+    let rec_len = read_u16_end(dbf, 10, true)?.to_u64()
+    if header_len < 33 || rec_len == 0 || header_len > dbf.len() { fail .MalformedHeader }
+    if n_recs > limits.max_vertices_per_geometry { fail .LimitExceeded }
+
+    let field_names = Vec.new<str>()
+    let field_lens = Vec.new<u64>()
+    let pos: u64 = 32
+    while pos + 32 <= header_len && dbf[pos] != 0x0D {
+        let end_n: u64 = 0
+        while end_n < 11 && dbf[pos + end_n] != 0 { end_n += 1 }
+        let fname = match (try std.text.from_utf8_slice(dbf[pos..(pos + end_n)])) {
+            .Ok(s) => s.trim()
+            .Err(_) => "field"
+        }
+        field_names.push(move fname)
+        field_lens.push(dbf[pos + 16].to_u64())
+        pos += 32
+    }
+
+    let rows = Vec.with_capacity<Vec<str>>(n_recs)
+    let rpos = header_len
+    for _r in 0..n_recs {
+        if rpos + rec_len > dbf.len() { break }
+        let row = Vec.with_capacity<str>(field_names.len())
+        let fpos = rpos + 1
+        for f in 0..field_names.len() {
+            let fl = field_lens[f]
+            if fpos + fl > dbf.len() { break }
+            let val = match (try std.text.from_utf8_slice(dbf[fpos..(fpos + fl)])) {
+                .Ok(s) => s.trim()
+                .Err(_) => ""
+            }
+            row.push(move val)
+            fpos += fl
+        }
+        rows.push(move row)
+        rpos += rec_len
+    }
+    (field_names, rows)
+}
+
+/// Decodes native ESRI Shapefile `.shp` (and optional `.dbf`) bytes into a `geo_vector.FeatureCollection`.
+pub fn decode_shapefile(shp: [u8], dbf_opt: Option<[u8]>, limits: geo_core.ParseLimits) -> geo_vector.FeatureCollection fails { IoError } {
+    if shp.len() < 100 { fail .UnexpectedEof }
+    if shp_read_u32_be(shp, 0)? != 9994 { fail .MalformedHeader }
+    if shp_read_u32_le(shp, 28)? != 1000 { fail .MalformedHeader }
+
+    let (col_names, dbf_rows): (Vec<str>, Vec<Vec<str>>) = if dbf_opt is .Some(dbf) {
+        decode_dbf_records(dbf, limits)?
+    } else {
+        (Vec.new<str>(), Vec.new<Vec<str>>())
+    }
+
+    let fc = geo_vector.FeatureCollection.new(geo_core.Crs.unknown())
+    let pos: u64 = 100
+    let rec_idx: u64 = 0
+    while pos + 8 <= shp.len() {
+        let _rec_num = shp_read_u32_be(shp, pos)?
+        let content_words = shp_read_u32_be(shp, pos + 4)?.to_u64()
+        let content_bytes = content_words * 2
+        pos += 8
+        if content_bytes < 4 || pos + content_bytes > shp.len() { fail .UnexpectedEof }
+
+        let stype = shp_read_u32_le(shp, pos)?
+        let geom: Option<geo_geometry.Geometry> = if stype == SHP_NULL {
+            .None
+        } else if stype == SHP_POINT {
+            if content_bytes < 20 { fail .UnexpectedEof }
+            let x = shp_read_f64_le(shp, pos + 4)?
+            let y = shp_read_f64_le(shp, pos + 12)?
+            let g = try { geo_geometry.Geometry.point(x, y)? } catch { e => fail .Geo(e) }
+            .Some(move g)
+        } else if stype == SHP_MULTIPOINT {
+            if content_bytes < 40 { fail .UnexpectedEof }
+            let np = shp_read_u32_le(shp, pos + 36)?.to_u64()
+            if np > limits.max_vertices_per_geometry || 40 + np * 16 > content_bytes { fail .LimitExceeded }
+            let pts = Vec.with_capacity<geo_core.Coord2D>(np)
+            for k in 0..np {
+                let x = shp_read_f64_le(shp, pos + 40 + k * 16)?
+                let y = shp_read_f64_le(shp, pos + 48 + k * 16)?
+                pts.push(geo_core.Coord2D { x, y })
+            }
+            let seq = try { geo_geometry.CoordSeq.from_2d(pts.view_of())? } catch { e => fail .Geo(e) }
+            .Some(.MultiPoint(geo_geometry.MultiPoint { coords: seq }))
+        } else if stype == SHP_POLYLINE || stype == SHP_POLYGON {
+            if content_bytes < 44 { fail .UnexpectedEof }
+            let n_parts = shp_read_u32_le(shp, pos + 36)?.to_u64()
+            let n_pts = shp_read_u32_le(shp, pos + 40)?.to_u64()
+            if n_parts == 0 || n_pts > limits.max_vertices_per_geometry { fail .LimitExceeded }
+            let pts_off = pos + 44 + n_parts * 4
+            if pts_off + n_pts * 16 > pos + content_bytes { fail .UnexpectedEof }
+            let parts = Vec.with_capacity<u64>(n_parts)
+            for p in 0..n_parts { parts.push(shp_read_u32_le(shp, pos + 44 + p * 4)?.to_u64()) }
+
+            if stype == SHP_POLYLINE {
+                let lines = Vec.with_capacity<geo_geometry.CoordSeq>(n_parts)
+                for p in 0..n_parts {
+                    let s0 = parts[p]
+                    let s1 = if p + 1 < n_parts { parts[p + 1] } else { n_pts }
+                    if s1 > n_pts || s0 > s1 { fail .MalformedHeader }
+                    let pts = Vec.with_capacity<geo_core.Coord2D>(s1 - s0)
+                    for k in s0..s1 {
+                        pts.push(geo_core.Coord2D {
+                            x: shp_read_f64_le(shp, pts_off + k * 16)?
+                            y: shp_read_f64_le(shp, pts_off + k * 16 + 8)?
+                        })
+                    }
+                    lines.push(try { geo_geometry.CoordSeq.from_2d(pts.view_of())? } catch { e => fail .Geo(e) })
+                }
+                if lines.len() == 1 {
+                    .Some(.LineString(geo_geometry.LineString { coords: lines[0].clone() }))
+                } else {
+                    .Some(.MultiLineString(geo_geometry.MultiLineString { parts: lines, dim: .XY }))
+                }
+            } else {
+                let rings = Vec.with_capacity<geo_geometry.LinearRing>(n_parts)
+                for p in 0..n_parts {
+                    let s0 = parts[p]
+                    let s1 = if p + 1 < n_parts { parts[p + 1] } else { n_pts }
+                    if s1 > n_pts || s0 > s1 { fail .MalformedHeader }
+                    let pts = Vec.with_capacity<geo_core.Coord2D>(s1 - s0)
+                    for k in s0..s1 {
+                        pts.push(geo_core.Coord2D {
+                            x: shp_read_f64_le(shp, pts_off + k * 16)?
+                            y: shp_read_f64_le(shp, pts_off + k * 16 + 8)?
+                        })
+                    }
+                    rings.push(try { geo_geometry.LinearRing.from_2d_auto_close(pts.view_of())? } catch { e => fail .Geo(e) })
+                }
+                let ext = rings[0].clone()
+                let holes = Vec.new<geo_geometry.LinearRing>()
+                for h in 1..rings.len() { holes.push(rings[h].clone()) }
+                let poly = geo_geometry.orient_polygon(geo_geometry.Polygon.new(move ext, move holes), true)
+                .Some(.Polygon(move poly))
+            }
+        } else {
+            fail .UnsupportedFormat
+        }
+
+        let feat = geo_vector.Feature.new(move geom)
+        if rec_idx < dbf_rows.len() {
+            for c in 0..std.num.min(col_names.len(), dbf_rows[rec_idx].len()) {
+                feat.set_prop(col_names[c].clone(), .Str(dbf_rows[rec_idx][c].clone()))
+            }
+        }
+        fc.push(move feat)
+        pos += content_bytes
+        rec_idx += 1
+    }
+    fc
+}
+
+/// Writes an ESRI Shapefile trio (`base.shp`, `base.shx`, `base.dbf`) atomically.
+pub fn write_shapefile(shp_path: str, fc: geo_vector.FeatureCollection) -> () needs { std.sys.Fs } fails { IoError } {
+    let base = if shp_path.ends_with(".shp") || shp_path.ends_with(".SHP") {
+        shp_path[0..(shp_path.len() - 4)].clone()
+    } else {
+        shp_path.clone()
+    }
+    let bundle = encode_shapefile(fc)?
+    try {
+        std.sys.Fs.write_atomic("${base}.shp", bundle.shp)?
+        std.sys.Fs.write_atomic("${base}.shx", bundle.shx)?
+        std.sys.Fs.write_atomic("${base}.dbf", bundle.dbf)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .System(kind)
+    }
+}
+
+/// Reads an ESRI Shapefile (`path.shp` + sibling `.dbf` if present) with `limits`.
+pub fn read_shapefile(shp_path: str, limits: geo_core.ParseLimits) -> geo_vector.FeatureCollection needs { std.sys.Fs } fails { IoError } {
+    let shp_raw = try { std.sys.Fs.read_regular_bounded(shp_path, limits.max_in_memory_bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail .System(kind)
+    }
+    let base = if shp_path.ends_with(".shp") || shp_path.ends_with(".SHP") {
+        shp_path[0..(shp_path.len() - 4)].clone()
+    } else {
+        shp_path.clone()
+    }
+    let dbf_path = "${base}.dbf"
+    let dbf_exists = try { std.sys.Fs.exists(dbf_path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if dbf_exists {
+        let dbf_raw = try { std.sys.Fs.read_regular_bounded(dbf_path, limits.max_in_memory_bytes)? } catch {
+            std.sys.IoError { kind, .. } => fail .System(kind)
+        }
+        decode_shapefile(shp_raw.view_of(), .Some(dbf_raw.view_of()), limits)?
+    } else {
+        decode_shapefile(shp_raw.view_of(), .None, limits)?
+    }
+}

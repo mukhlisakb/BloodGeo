@@ -1,0 +1,630 @@
+namespace geo_io
+
+// ============================================================================
+// Phase 7: BigTIFF (64-bit offsets, version 43) & Cloud Optimized GeoTIFF (COG)
+// Native, bounded by `ParseLimits`, zero C dependencies.
+// ============================================================================
+
+const TAG_NEW_SUBFILE_TYPE: u16 = 254
+const FIELD_LONG8: u16 = 16
+
+priv struct BigTag {
+    tag: u16
+    ft: u16
+    count: u64
+    payload: Vec<u8>
+}
+
+priv fn big_u64_tag(tag: u16, v: u64) -> BigTag {
+    let b = std.bytes.Bytes.with_capacity(8); b.push_u64_le(v)
+    BigTag { tag, ft: FIELD_LONG8, count: 1, payload: b.into_vec() }
+}
+
+priv fn big_u16_tag(tag: u16, v: u16) -> BigTag {
+    let b = std.bytes.Bytes.with_capacity(2); b.push_u16_le(v)
+    BigTag { tag, ft: FIELD_SHORT, count: 1, payload: b.into_vec() }
+}
+
+/// Encodes a `geo_raster.Raster` as a compliant BigTIFF (version 43, 64-bit offsets/counts).
+pub fn encode_bigtiff(r: geo_raster.Raster, opts: GeoTiffWriteOptions) -> Vec<u8> fails { IoError } {
+    if r.bands.is_empty() { fail .MalformedHeader }
+    let dtype = r.bands[0].dtype()
+    let bps = (dtype.byte_width() * 8).to_u16()
+    let sf: u16 = match dtype {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => 1
+        .Int8 | .Int16 | .Int32 | .Int64 => 2
+        .Float32 | .Float64 => 3
+    }
+    let nb = r.bands.len()
+    let rps = std.num.max(1u64, std.num.min(r.height, opts.rows_per_strip.to_u64()))
+    let n_strips = (r.height + rps - 1) / rps
+
+    let strip_blobs = Vec.with_capacity<Vec<u8>>(n_strips)
+    for si in 0..n_strips {
+        let r0 = si * rps
+        let r1 = std.num.min(r.height, r0 + rps)
+        let raw_chunk = std.bytes.Bytes.with_capacity((r1 - r0) * r.width * nb * dtype.byte_width())
+        for row in r0..r1 {
+            for col in 0..r.width {
+                let px_i = row * r.width + col
+                for b in 0..nb {
+                    push_sample_le(mut raw_chunk, r.bands[b].data, px_i, dtype)
+                }
+            }
+        }
+        let comp = compress_chunk(opts.compression, raw_chunk.view_of())
+        strip_blobs.push(move comp)
+    }
+
+    // Layout: [16-byte BigTIFF header] [strip payloads] [IFD] [out-of-line tag values]
+    let out = std.bytes.Bytes.with_capacity(4096)
+    // Header: 'I','I', 43u16, 8u16 (offset size), 0u16, <u64 first IFD offset patched below>
+    out.push_byte('I')
+    out.push_byte('I')
+    out.push_u16_le(43)
+    out.push_u16_le(8)
+    out.push_u16_le(0)
+    out.push_u64_le(0) // placeholder at offset 8
+
+    let offsets = Vec.with_capacity<u64>(n_strips)
+    let counts = Vec.with_capacity<u64>(n_strips)
+    for i in 0..n_strips {
+        offsets.push(out.len())
+        counts.push(strip_blobs[i].len())
+        out.push_bytes(strip_blobs[i].view_of())
+    }
+    if out.len() % 2 != 0 { out.push_byte(0) }
+    let ifd_off = out.len()
+
+    // Patch first IFD offset at bytes 8..16
+    let off_b = std.bytes.Bytes.with_capacity(8)
+    off_b.push_u64_le(ifd_off)
+    let hdr_mut = out.slice_mut(8, 16)
+    for k in 0..8 { hdr_mut[k] = off_b.view_of()[k] }
+
+    // Build sorted BigTIFF tags
+    let tags = Vec.with_capacity<BigTag>(16)
+    tags.push(big_u64_tag(TAG_IMAGE_WIDTH, r.width))
+    tags.push(big_u64_tag(TAG_IMAGE_LENGTH, r.height))
+
+    let bps_b = std.bytes.Bytes.with_capacity(nb * 2)
+    for _i in 0..nb { bps_b.push_u16_le(bps) }
+    tags.push(BigTag { tag: TAG_BITS_PER_SAMPLE, ft: FIELD_SHORT, count: nb, payload: bps_b.into_vec() })
+
+    let comp_code: u16 = match opts.compression {
+        .None => 1, .Lzw => 5, .Deflate => 8, .PackBits => 32773, .Zstd => 50000
+    }
+    tags.push(big_u16_tag(TAG_COMPRESSION, comp_code))
+    tags.push(big_u16_tag(TAG_PHOTOMETRIC, if nb >= 3 { 2 } else { 1 }))
+
+    let off_payload = std.bytes.Bytes.with_capacity(n_strips * 8)
+    for i in 0..n_strips { off_payload.push_u64_le(offsets[i]) }
+    tags.push(BigTag { tag: TAG_STRIP_OFFSETS, ft: FIELD_LONG8, count: n_strips, payload: off_payload.into_vec() })
+
+    tags.push(big_u16_tag(TAG_SAMPLES_PER_PIXEL, nb.to_u16()))
+    tags.push(big_u64_tag(TAG_ROWS_PER_STRIP, rps))
+
+    let cnt_payload = std.bytes.Bytes.with_capacity(n_strips * 8)
+    for i in 0..n_strips { cnt_payload.push_u64_le(counts[i]) }
+    tags.push(BigTag { tag: TAG_STRIP_BYTE_COUNTS, ft: FIELD_LONG8, count: n_strips, payload: cnt_payload.into_vec() })
+
+    tags.push(big_u16_tag(TAG_PLANAR_CONFIG, 1))
+    let sf_b = std.bytes.Bytes.with_capacity(nb * 2)
+    for _i in 0..nb { sf_b.push_u16_le(sf) }
+    tags.push(BigTag { tag: TAG_SAMPLE_FORMAT, ft: FIELD_SHORT, count: nb, payload: sf_b.into_vec() })
+
+    // ModelPixelScale + ModelTiepoint (north-up) or ModelTransformation
+    let gt = r.transform
+    let mtf_b = std.bytes.Bytes.with_capacity(128)
+    let mtf_vals: [f64; 16] = [
+        gt.a, gt.b, 0.0, gt.c,
+        gt.d, gt.e, 0.0, gt.f,
+        0.0,  0.0,  0.0, 0.0,
+        0.0,  0.0,  0.0, 1.0,
+    ]
+    for i in 0..16 { mtf_b.push_u64_le(mtf_vals[i].to_bits()) }
+    tags.push(BigTag { tag: TAG_MODEL_TRANSFORM, ft: FIELD_DOUBLE, count: 16, payload: mtf_b.into_vec() })
+
+    if r.crs.epsg_code() is .Some(epsg) {
+        let gk_b = std.bytes.Bytes.with_capacity(24)
+        let is_geo = r.crs.kind is .Geographic2D
+        gk_b.push_u16_le(1); gk_b.push_u16_le(1); gk_b.push_u16_le(0); gk_b.push_u16_le(2)
+        gk_b.push_u16_le(GEOKEY_MODEL_TYPE); gk_b.push_u16_le(0); gk_b.push_u16_le(1); gk_b.push_u16_le(if is_geo { 2 } else { 1 })
+        gk_b.push_u16_le(if is_geo { GEOKEY_GEOGRAPHIC_TYPE } else { GEOKEY_PROJECTED_CS_TYPE })
+        gk_b.push_u16_le(0); gk_b.push_u16_le(1); gk_b.push_u16_le(epsg.to_u16())
+        tags.push(BigTag { tag: TAG_GEO_KEY_DIRECTORY, ft: FIELD_SHORT, count: 12, payload: gk_b.into_vec() })
+    }
+
+    if r.bands[0].nodata.is_set() {
+        let nd_str = match r.bands[0].nodata {
+            .Float(v) => "$v"
+            .Int(v) => "$v"
+            .UInt(v) => "$v"
+            .None => ""
+        }
+        let nb_b = std.bytes.Bytes.with_capacity(nd_str.len() + 1)
+        nb_b.push_str(nd_str)
+        nb_b.push_byte(0)
+        tags.push(BigTag { tag: TAG_GDAL_NODATA, ft: FIELD_ASCII, count: nb_b.len(), payload: nb_b.into_vec() })
+    }
+
+    // Write BigTIFF IFD: u64 num_entries + 20 bytes/entry + u64 next_ifd(0) + extra payload
+    let n_tags = tags.len()
+    let extra_start = ifd_off + 8 + n_tags * 20 + 8
+    let extra = std.bytes.Bytes.with_capacity(512)
+    out.push_u64_le(n_tags)
+    for i in 0..n_tags {
+        let t = tags[i]
+        out.push_u16_le(t.tag)
+        out.push_u16_le(t.ft)
+        out.push_u64_le(t.count)
+        if t.payload.len() <= 8 {
+            for k in 0..8 {
+                out.push_byte(if k < t.payload.len() { t.payload[k] } else { 0 })
+            }
+        } else {
+            let v_off = extra_start + extra.len()
+            out.push_u64_le(v_off)
+            extra.push_bytes(t.payload.view_of())
+            if extra.len() % 2 != 0 { extra.push_byte(0) }
+        }
+    }
+    out.push_u64_le(0)
+    out.push_bytes(extra.view_of())
+    out.into_vec()
+}
+
+priv fn push_sample_le(mut out: std.bytes.Bytes, buf: geo_numeric.TypedBuffer, idx: u64, dtype: geo_core.DType) {
+    match buf {
+        .U8(v) => out.push_byte(v[idx])
+        .I8(v) => out.push_byte(v[idx].to_u8())
+        .U16(v) => out.push_u16_le(v[idx])
+        .I16(v) => out.push_u16_le(v[idx].to_u16())
+        .U32(v) => out.push_u32_le(v[idx])
+        .I32(v) => out.push_u32_le(v[idx].to_u32())
+        .U64(v) => out.push_u64_le(v[idx])
+        .I64(v) => out.push_u64_le(v[idx].to_u64())
+        .F32(v) => out.push_u32_le(v[idx].to_bits())
+        .F64(v) => out.push_u64_le(v[idx].to_bits())
+    }
+    let _ = dtype
+}
+
+priv fn big_entry_u64_vals(raw: [u8], entry_off: u64, ft: u16, count: u64, le: bool) -> Vec<u64> fails { IoError } {
+    let elem_sz: u64 = match ft {
+        3 => 2
+        4 => 4
+        16 => 8
+        _ => fail .UnsupportedFormat
+    }
+    let total_b = try { geo_numeric.checked_mul_u64(count, elem_sz)? } catch { e => fail .Geo(e) }
+    let data_off = if total_b <= 8 { entry_off + 12 } else { read_u64_end(raw, entry_off + 12, le)? }
+    let out = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let p = data_off + i * elem_sz
+        if elem_sz == 2 {
+            out.push(read_u16_end(raw, p, le)?.to_u64())
+        } else if elem_sz == 4 {
+            out.push(read_u32_end(raw, p, le)?.to_u64())
+        } else {
+            out.push(read_u64_end(raw, p, le)?)
+        }
+    }
+    out
+}
+
+/// Decodes a BigTIFF (version 43, LE or BE) enforcing `limits`.
+pub fn decode_bigtiff(raw: [u8], limits: geo_core.ParseLimits) -> geo_raster.Raster fails { IoError } {
+    if raw.len() < 16 { fail .UnexpectedEof }
+    let le = if raw[0] == 'I' && raw[1] == 'I' {
+        true
+    } else if raw[0] == 'M' && raw[1] == 'M' {
+        false
+    } else {
+        fail .MalformedHeader
+    }
+    if read_u16_end(raw, 2, le)? != 43 { fail .MalformedHeader }
+    if read_u16_end(raw, 4, le)? != 8 || read_u16_end(raw, 6, le)? != 0 { fail .MalformedHeader }
+    let ifd_off = read_u64_end(raw, 8, le)?
+    let n_entries = read_u64_end(raw, ifd_off, le)?
+    if n_entries == 0 || n_entries > limits.max_ifd_entries.to_u64() { fail .LimitExceeded }
+
+    let width: u64 = 0
+    let height: u64 = 0
+    let bands: u64 = 1
+    let bps: u16 = 8
+    let sample_fmt: u16 = 1
+    let comp = TiffCompression.None
+    let rps: u64 = 0
+    let strip_offsets = Vec.new<u64>()
+    let strip_counts = Vec.new<u64>()
+    let transform = geo_core.AffineTransform.identity()
+    let crs = geo_core.Crs.unknown()
+    let nodata = geo_core.NoData.None
+
+    for i in 0..n_entries {
+        let eoff = ifd_off + 8 + i * 20
+        let tag = read_u16_end(raw, eoff, le)?
+        let ft = read_u16_end(raw, eoff + 2, le)?
+        let count = read_u64_end(raw, eoff + 4, le)?
+        if tag == TAG_IMAGE_WIDTH {
+            let v = big_entry_u64_vals(raw, eoff, ft, 1, le)?
+            width = v[0]
+        } else if tag == TAG_IMAGE_LENGTH {
+            let v = big_entry_u64_vals(raw, eoff, ft, 1, le)?
+            height = v[0]
+        } else if tag == TAG_BITS_PER_SAMPLE {
+            let v = big_entry_u64_vals(raw, eoff, ft, 1, le)?
+            bps = v[0].to_u16()
+        } else if tag == TAG_SAMPLES_PER_PIXEL {
+            let v = big_entry_u64_vals(raw, eoff, ft, 1, le)?
+            bands = v[0]
+        } else if tag == TAG_SAMPLE_FORMAT {
+            let v = big_entry_u64_vals(raw, eoff, ft, 1, le)?
+            sample_fmt = v[0].to_u16()
+        } else if tag == TAG_COMPRESSION {
+            let v = big_entry_u64_vals(raw, eoff, ft, 1, le)?
+            comp = match v[0] {
+                1 => .None, 5 => .Lzw, 8 | 32946 => .Deflate, 32773 => .PackBits, 50000 => .Zstd
+                _ => fail .UnsupportedCompression
+            }
+        } else if tag == TAG_ROWS_PER_STRIP {
+            let v = big_entry_u64_vals(raw, eoff, ft, 1, le)?
+            rps = v[0]
+        } else if tag == TAG_STRIP_OFFSETS {
+            strip_offsets = big_entry_u64_vals(raw, eoff, ft, count, le)?
+        } else if tag == TAG_STRIP_BYTE_COUNTS {
+            strip_counts = big_entry_u64_vals(raw, eoff, ft, count, le)?
+        } else if tag == TAG_MODEL_TRANSFORM && count == 16 && ft == FIELD_DOUBLE {
+            let doff = read_u64_end(raw, eoff + 12, le)?
+            transform = geo_core.AffineTransform {
+                a: read_f64_end(raw, doff, le)?
+                b: read_f64_end(raw, doff + 8, le)?
+                c: read_f64_end(raw, doff + 24, le)?
+                d: read_f64_end(raw, doff + 32, le)?
+                e: read_f64_end(raw, doff + 40, le)?
+                f: read_f64_end(raw, doff + 56, le)?
+            }
+        } else if tag == TAG_GEO_KEY_DIRECTORY && count >= 4 && ft == FIELD_SHORT {
+            let gks = big_entry_u64_vals(raw, eoff, ft, count, le)?
+            let num_keys = gks[3]
+            for k in 0..num_keys {
+                let base = 4 + k * 4
+                if base + 3 < gks.len() {
+                    let kid = gks[base].to_u16()
+                    let val = gks[base + 3].to_u32()
+                    if (kid == GEOKEY_GEOGRAPHIC_TYPE || kid == GEOKEY_PROJECTED_CS_TYPE) && val != 0 {
+                        if val == 4326 { crs = geo_core.Crs.wgs84() }
+                        else if val == 3857 { crs = geo_core.Crs.web_mercator() }
+                        else {
+                            crs = geo_core.Crs {
+                                authority: .Some(geo_core.AuthorityCode.epsg(val))
+                                name: "EPSG:$val"
+                                kind: if kid == GEOKEY_GEOGRAPHIC_TYPE { .Geographic2D } else { .Projected }
+                                axis_order: .EastNorth
+                                unit: if kid == GEOKEY_GEOGRAPHIC_TYPE { .Angular(.Degree) } else { .Linear(.Meter) }
+                                ellipsoid: .Some(geo_core.ELLIPSOID_WGS84)
+                                wkt: .None
+                            }
+                        }
+                    }
+                }
+            }
+        } else if tag == TAG_GDAL_NODATA && count > 0 && ft == FIELD_ASCII {
+            let soff = if count <= 8 { eoff + 12 } else { read_u64_end(raw, eoff + 12, le)? }
+            let sb = checked_slice(raw, soff, count)?
+            let slen = if sb[count - 1] == 0 { count - 1 } else { count }
+            if (try std.text.from_utf8_slice(sb[0..slen])).ok() is .Some(ns) {
+                if (try std.num.parse_f64(ns.trim())).ok() is .Some(nv) {
+                    nodata = .Float(nv)
+                }
+            }
+        }
+    }
+
+    if width == 0 || height == 0 || bands == 0 { fail .MalformedHeader }
+    if width > limits.max_raster_width || height > limits.max_raster_height { fail .LimitExceeded }
+    let dtype: geo_core.DType = match (sample_fmt, bps) {
+        (1, 8) => .UInt8, (2, 8) => .Int8
+        (1, 16) => .UInt16, (2, 16) => .Int16
+        (1, 32) => .UInt32, (2, 32) => .Int32
+        (1, 64) => .UInt64, (2, 64) => .Int64
+        (3, 32) => .Float32, (3, 64) => .Float64
+        _ => fail .UnsupportedFormat
+    }
+    let total_px = try { geo_numeric.checked_mul_u64(width, height)? } catch { e => fail .Geo(e) }
+    let px_bytes = try { geo_numeric.checked_mul_u64(total_px, bands * dtype.byte_width())? } catch { e => fail .Geo(e) }
+    if px_bytes > limits.max_in_memory_bytes { fail .LimitExceeded }
+    if strip_offsets.len() != strip_counts.len() || strip_offsets.is_empty() { fail .MalformedHeader }
+    let rows_per = if rps == 0 { height } else { rps }
+
+    // Decode all strips into per-band f32/native buffers
+    let band_bufs = Vec.with_capacity<Vec<u8>>(bands)
+    for _b in 0..bands {
+        band_bufs.push(Vec.with_capacity<u8>(total_px * dtype.byte_width()))
+    }
+    let bsz = dtype.byte_width()
+    for si in 0..strip_offsets.len() {
+        let r0 = si * rows_per
+        let r1 = std.num.min(height, r0 + rows_per)
+        let expected_b = (r1 - r0) * width * bands * bsz
+        let raw_chunk = checked_slice(raw, strip_offsets[si], strip_counts[si])?
+        let dec = decompress_chunk(comp, raw_chunk, std.num.min(limits.max_tile_bytes, expected_b + 64))?
+        if dec.len() < expected_b { fail .UnexpectedEof }
+        let pos: u64 = 0
+        for _row in r0..r1 {
+            for _col in 0..width {
+                for b in 0..bands {
+                    if le || bsz == 1 {
+                        for k in 0..bsz { band_bufs[b].push(dec[pos + k]) }
+                    } else {
+                        for k in 0..bsz { band_bufs[b].push(dec[pos + (bsz - 1 - k)]) }
+                    }
+                    pos += bsz
+                }
+            }
+        }
+    }
+
+    let rbands = Vec.with_capacity<geo_raster.RasterBand>(bands)
+    for b in 0..bands {
+        let tb = try { geo_numeric.TypedBuffer.from_le_bytes(dtype, band_bufs[b].view_of(), limits)? } catch { e => fail .Geo(e) }
+        let rb = try { geo_raster.RasterBand.new((b + 1).to_u32(), width, height, move tb, nodata)? } catch { e => fail .Geo(e) }
+        rbands.push(move rb)
+    }
+    try { geo_raster.Raster.new(width, height, transform, move crs, move rbands)? } catch { e => fail .Geo(e) }
+}
+
+// ============================================================================
+// Cloud Optimized GeoTIFF (COG) Writer (IFDs-First + Tiled Overviews) & Validator
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct CogValidation {
+    pub is_valid_cog: bool
+    pub is_tiled: bool
+    pub ifds_before_data: bool
+    pub overview_count: u32
+}
+
+priv struct CogTag {
+    tag: u16
+    ft: u16
+    count: u32
+    payload: Vec<u8>
+}
+
+/// Encodes a Cloud Optimized GeoTIFF (COG) with tiled layout, optional reduced-resolution overview IFDs,
+/// and strict IFD-chain-before-tile-payloads ordering for single HTTP range header fetching.
+pub fn encode_cog(
+    r: geo_raster.Raster,
+    overview_factors: [u32],
+    compression: TiffCompression,
+    tile_size: u32 = 256,
+) -> Vec<u8> fails { IoError } {
+    // Build full-res + overview rasters
+    let levels = Vec.with_capacity<geo_raster.Raster>(1 + overview_factors.len())
+    levels.push(r.clone())
+    if !overview_factors.is_empty() {
+        let ovs = try { geo_raster.build_overviews(r, overview_factors, .Average)? } catch { e => fail .Geo(e) }
+        for i in 0..ovs.len() { levels.push(ovs[i].clone()) }
+    }
+
+    // For each level, pre-compress all tiles so exact byte sizes are known before laying out IFDs first!
+    let ts = std.num.max(16u32, (tile_size / 16) * 16)
+    let level_tiles = Vec.with_capacity<Vec<Vec<u8>>>(levels.len())
+    for lv in 0..levels.len() {
+        let cur = levels[lv]
+        let dt = cur.bands[0].dtype()
+        let nb = cur.bands.len()
+        let tw = ts.to_u64()
+        let th = ts.to_u64()
+        let tx_n = (cur.width + tw - 1) / tw
+        let ty_n = (cur.height + th - 1) / th
+        let blobs = Vec.with_capacity<Vec<u8>>(tx_n * ty_n)
+        for ty in 0..ty_n {
+            for tx in 0..tx_n {
+                let raw_tile = std.bytes.Bytes.with_capacity(tw * th * nb * dt.byte_width())
+                for lr in 0..th {
+                    let row = ty * th + lr
+                    for lc in 0..tw {
+                        let col = tx * tw + lc
+                        if row < cur.height && col < cur.width {
+                            let idx = row * cur.width + col
+                            for b in 0..nb { push_sample_le(mut raw_tile, cur.bands[b].data, idx, dt) }
+                        } else {
+                            for _z in 0..(nb * dt.byte_width()) { raw_tile.push_byte(0) }
+                        }
+                    }
+                }
+                blobs.push(compress_chunk(compression, raw_tile.view_of()))
+            }
+        }
+        level_tiles.push(move blobs)
+    }
+
+    // Phase 1: Measure exact size of all IFD headers + out-of-line tag arrays so IFDs sit at file offset 8!
+    let n_lv = levels.len()
+    // Construct each IFD's tag skeletons (with placeholder tile offsets that we patch once tile region starts).
+    let ifd_start_offs = Vec.filled<u64>(n_lv, 0)
+    let tile_off_patch_pos = Vec.filled<u64>(n_lv, 0)
+    let tile_off_inline = Vec.filled<bool>(n_lv, false)
+
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_byte('I'); out.push_byte('I'); out.push_u16_le(42); out.push_u32_le(8)
+
+    let comp_code: u16 = match compression {
+        .None => 1, .Lzw => 5, .Deflate => 8, .PackBits => 32773, .Zstd => 50000
+    }
+    let next_ifd_patch = Vec.filled<u64>(n_lv, 0)
+
+    for lv in 0..n_lv {
+        if out.len() % 2 != 0 { out.push_byte(0) }
+        ifd_start_offs[lv] = out.len()
+        let cur = levels[lv]
+        let dt = cur.bands[0].dtype()
+        let bps = (dt.byte_width() * 8).to_u16()
+        let sf: u16 = match dt {
+            .UInt8 | .UInt16 | .UInt32 | .UInt64 => 1
+            .Int8 | .Int16 | .Int32 | .Int64 => 2
+            .Float32 | .Float64 => 3
+        }
+        let nb = cur.bands.len()
+        let n_tiles = level_tiles[lv].len()
+
+        // Tags (sorted strictly ascending by tag ID)
+        let tags = Vec.with_capacity<CogTag>(16)
+        if lv > 0 {
+            let b = std.bytes.Bytes.with_capacity(4); b.push_u32_le(1)
+            tags.push(CogTag { tag: TAG_NEW_SUBFILE_TYPE, ft: FIELD_LONG, count: 1, payload: b.into_vec() })
+        }
+        let b_w = std.bytes.Bytes.with_capacity(4); b_w.push_u32_le(cur.width.to_u32())
+        tags.push(CogTag { tag: TAG_IMAGE_WIDTH, ft: FIELD_LONG, count: 1, payload: b_w.into_vec() })
+        let b_h = std.bytes.Bytes.with_capacity(4); b_h.push_u32_le(cur.height.to_u32())
+        tags.push(CogTag { tag: TAG_IMAGE_LENGTH, ft: FIELD_LONG, count: 1, payload: b_h.into_vec() })
+        let b_bps = std.bytes.Bytes.with_capacity(nb * 2)
+        for _i in 0..nb { b_bps.push_u16_le(bps) }
+        tags.push(CogTag { tag: TAG_BITS_PER_SAMPLE, ft: FIELD_SHORT, count: nb.to_u32(), payload: b_bps.into_vec() })
+        let b_c = std.bytes.Bytes.with_capacity(2); b_c.push_u16_le(comp_code)
+        tags.push(CogTag { tag: TAG_COMPRESSION, ft: FIELD_SHORT, count: 1, payload: b_c.into_vec() })
+        let b_ph = std.bytes.Bytes.with_capacity(2); b_ph.push_u16_le(if nb >= 3 { 2 } else { 1 })
+        tags.push(CogTag { tag: TAG_PHOTOMETRIC, ft: FIELD_SHORT, count: 1, payload: b_ph.into_vec() })
+        let b_spp = std.bytes.Bytes.with_capacity(2); b_spp.push_u16_le(nb.to_u16())
+        tags.push(CogTag { tag: TAG_SAMPLES_PER_PIXEL, ft: FIELD_SHORT, count: 1, payload: b_spp.into_vec() })
+        let b_pc = std.bytes.Bytes.with_capacity(2); b_pc.push_u16_le(1)
+        tags.push(CogTag { tag: TAG_PLANAR_CONFIG, ft: FIELD_SHORT, count: 1, payload: b_pc.into_vec() })
+        let b_tw = std.bytes.Bytes.with_capacity(4); b_tw.push_u32_le(ts)
+        tags.push(CogTag { tag: TAG_TILE_WIDTH, ft: FIELD_LONG, count: 1, payload: b_tw.into_vec() })
+        let b_th = std.bytes.Bytes.with_capacity(4); b_th.push_u32_le(ts)
+        tags.push(CogTag { tag: TAG_TILE_LENGTH, ft: FIELD_LONG, count: 1, payload: b_th.into_vec() })
+
+        // Placeholder TileOffsets (n_tiles * u32)
+        let b_to = std.bytes.Bytes.with_capacity(n_tiles * 4)
+        for _i in 0..n_tiles { b_to.push_u32_le(0) }
+        tags.push(CogTag { tag: TAG_TILE_OFFSETS, ft: FIELD_LONG, count: n_tiles.to_u32(), payload: b_to.into_vec() })
+
+        let b_tc = std.bytes.Bytes.with_capacity(n_tiles * 4)
+        for i in 0..n_tiles { b_tc.push_u32_le(level_tiles[lv][i].len().to_u32()) }
+        tags.push(CogTag { tag: TAG_TILE_BYTE_COUNTS, ft: FIELD_LONG, count: n_tiles.to_u32(), payload: b_tc.into_vec() })
+
+        let b_sf = std.bytes.Bytes.with_capacity(nb * 2)
+        for _i in 0..nb { b_sf.push_u16_le(sf) }
+        tags.push(CogTag { tag: TAG_SAMPLE_FORMAT, ft: FIELD_SHORT, count: nb.to_u32(), payload: b_sf.into_vec() })
+
+        if lv == 0 {
+            let gt = cur.transform
+            let mtf_b = std.bytes.Bytes.with_capacity(128)
+            let mtf_vals: [f64; 16] = [
+                gt.a, gt.b, 0.0, gt.c,
+                gt.d, gt.e, 0.0, gt.f,
+                0.0,  0.0,  0.0, 0.0,
+                0.0,  0.0,  0.0, 1.0,
+            ]
+            for i in 0..16 { mtf_b.push_u64_le(mtf_vals[i].to_bits()) }
+            tags.push(CogTag { tag: TAG_MODEL_TRANSFORM, ft: FIELD_DOUBLE, count: 16, payload: mtf_b.into_vec() })
+            if cur.crs.epsg_code() is .Some(epsg) {
+                let gk_b = std.bytes.Bytes.with_capacity(24)
+                let is_geo = cur.crs.kind is .Geographic2D
+                gk_b.push_u16_le(1); gk_b.push_u16_le(1); gk_b.push_u16_le(0); gk_b.push_u16_le(2)
+                gk_b.push_u16_le(GEOKEY_MODEL_TYPE); gk_b.push_u16_le(0); gk_b.push_u16_le(1); gk_b.push_u16_le(if is_geo { 2 } else { 1 })
+                gk_b.push_u16_le(if is_geo { GEOKEY_GEOGRAPHIC_TYPE } else { GEOKEY_PROJECTED_CS_TYPE })
+                gk_b.push_u16_le(0); gk_b.push_u16_le(1); gk_b.push_u16_le(epsg.to_u16())
+                tags.push(CogTag { tag: TAG_GEO_KEY_DIRECTORY, ft: FIELD_SHORT, count: 12, payload: gk_b.into_vec() })
+            }
+        }
+
+        let nt = tags.len()
+        let extra_start = out.len() + 2 + nt * 12 + 4
+        let extra = std.bytes.Bytes.with_capacity(256)
+        out.push_u16_le(nt.to_u16())
+        for i in 0..nt {
+            let t = tags[i]
+            out.push_u16_le(t.tag)
+            out.push_u16_le(t.ft)
+            out.push_u32_le(t.count)
+            if t.payload.len() <= 4 {
+                if t.tag == TAG_TILE_OFFSETS {
+                    tile_off_patch_pos[lv] = out.len()
+                    tile_off_inline[lv] = true
+                }
+                for k in 0..4 { out.push_byte(if k < t.payload.len() { t.payload[k] } else { 0 }) }
+            } else {
+                let voff = extra_start + extra.len()
+                if t.tag == TAG_TILE_OFFSETS {
+                    tile_off_patch_pos[lv] = voff
+                    tile_off_inline[lv] = false
+                }
+                out.push_u32_le(voff.to_u32())
+                extra.push_bytes(t.payload.view_of())
+                if extra.len() % 2 != 0 { extra.push_byte(0) }
+            }
+        }
+        next_ifd_patch[lv] = out.len()
+        out.push_u32_le(0)
+        out.push_bytes(extra.view_of())
+    }
+
+    // Patch IFD chain next-offset pointers
+    for lv in 0..(n_lv - 1) {
+        let p = next_ifd_patch[lv]
+        let pb = std.bytes.Bytes.with_capacity(4)
+        pb.push_u32_le(ifd_start_offs[lv + 1].to_u32())
+        let sl = out.slice_mut(p, p + 4)
+        for k in 0..4 { sl[k] = pb.view_of()[k] }
+    }
+
+    // Phase 2: Append tile payloads coarsest-overview-first (COG layout!) and patch TileOffsets
+    loop (lv_rem: u64 = n_lv) {
+        if lv_rem == 0 { break }
+        let lv = lv_rem - 1
+        let n_tiles = level_tiles[lv].len()
+        let patch_base = tile_off_patch_pos[lv]
+        for ti in 0..n_tiles {
+            let toff = out.len()
+            out.push_bytes(level_tiles[lv][ti].view_of())
+            let pb = std.bytes.Bytes.with_capacity(4)
+            pb.push_u32_le(toff.to_u32())
+            let ppos = patch_base + ti * 4
+            let sl = out.slice_mut(ppos, ppos + 4)
+            for k in 0..4 { sl[k] = pb.view_of()[k] }
+        }
+        continue(lv_rem - 1)
+    }
+    let _ = tile_off_inline
+    out.into_vec()
+}
+
+/// Validates Cloud Optimized GeoTIFF (COG) structural compliance:
+/// tiled layout + all IFDs stored before the first tile data offset.
+pub fn validate_cog(raw: [u8], limits: geo_core.ParseLimits) -> CogValidation fails { IoError } {
+    let meta = parse_geotiff_meta(raw, limits)?
+    if !meta.tiled || meta.chunk_offsets.is_empty() {
+        return CogValidation { is_valid_cog: false, is_tiled: false, ifds_before_data: false, overview_count: 0 }
+    }
+    let min_tile_off = meta.chunk_offsets[0]
+    for i in 1..meta.chunk_offsets.len() {
+        if meta.chunk_offsets[i] < min_tile_off { min_tile_off = meta.chunk_offsets[i] }
+    }
+
+    // Walk Classic TIFF IFD chain ensuring every IFD offset < min_tile_off and no cycle
+    let le = meta.little_endian
+    let cur = read_u32_end(raw, 4, le)?.to_u64()
+    let ifd_count: u32 = 0
+    let all_before = true
+    while cur != 0 && ifd_count < limits.max_ifd_count {
+        if cur >= min_tile_off {
+            all_before = false
+        }
+        let n_entries = read_u16_end(raw, cur, le)?.to_u64()
+        let next_pos = cur + 2 + n_entries * 12
+        cur = read_u32_end(raw, next_pos, le)?.to_u64()
+        ifd_count += 1
+    }
+    let ov_count = if ifd_count > 0 { ifd_count - 1 } else { 0 }
+    CogValidation {
+        is_valid_cog: meta.tiled && all_before
+        is_tiled: meta.tiled
+        ifds_before_data: all_before
+        overview_count: ov_count
+    }
+}

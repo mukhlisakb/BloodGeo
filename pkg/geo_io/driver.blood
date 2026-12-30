@@ -6,29 +6,29 @@ pub enum DriverId {
     InMemory
     AsciiGrid
     GeoTiff
+    BigTiff
+    Cog
     GeoJson
+    GeoJsonSeq
     Wkt
     Wkb
     Csv
+    Shapefile
+    Gpx
+    Kml
 }
 
-/// Returns capability descriptors for all currently implemented native drivers.
+/// Returns capability descriptors for all 13 implemented native drivers.
 pub fn list_drivers() -> Vec<geo_core.DriverDescriptor> {
-    let out = Vec.with_capacity<geo_core.DriverDescriptor>(7)
+    let out = Vec.with_capacity<geo_core.DriverDescriptor>(13)
     out.push(geo_core.DriverDescriptor {
         short_name: "MEM"
         long_name: "In-Memory Raster"
         extensions: []
         capabilities: geo_core.DriverCapabilities {
-            can_read: true
-            can_write: true
-            random_access: true
-            streaming: true
-            supports_metadata: true
-            supports_crs: true
-            supports_compression: false
-            thread_safe_read: true
-            is_native: true
+            can_read: true, can_write: true, random_access: true, streaming: true
+            supports_metadata: true, supports_crs: true, supports_compression: false
+            thread_safe_read: true, is_native: true
         }
     })
     out.push(geo_core.DriverDescriptor {
@@ -36,15 +36,9 @@ pub fn list_drivers() -> Vec<geo_core.DriverDescriptor> {
         long_name: "ESRI ASCII Grid"
         extensions: ["asc", "grd"]
         capabilities: geo_core.DriverCapabilities {
-            can_read: true
-            can_write: true
-            random_access: false
-            streaming: true
-            supports_metadata: false
-            supports_crs: false
-            supports_compression: false
-            thread_safe_read: true
-            is_native: true
+            can_read: true, can_write: true, random_access: false, streaming: true
+            supports_metadata: false, supports_crs: false, supports_compression: false
+            thread_safe_read: true, is_native: true
         }
     })
     out.push(geo_core.DriverDescriptor {
@@ -52,15 +46,29 @@ pub fn list_drivers() -> Vec<geo_core.DriverDescriptor> {
         long_name: "GeoTIFF 1.1 (Classic TIFF 6.0)"
         extensions: ["tif", "tiff"]
         capabilities: geo_core.DriverCapabilities {
-            can_read: true
-            can_write: true
-            random_access: true
-            streaming: true
-            supports_metadata: true
-            supports_crs: true
-            supports_compression: true
-            thread_safe_read: true
-            is_native: true
+            can_read: true, can_write: true, random_access: true, streaming: true
+            supports_metadata: true, supports_crs: true, supports_compression: true
+            thread_safe_read: true, is_native: true
+        }
+    })
+    out.push(geo_core.DriverDescriptor {
+        short_name: "BigTIFF"
+        long_name: "BigTIFF 64-bit GeoTIFF (version 43)"
+        extensions: ["btf", "tif", "tiff"]
+        capabilities: geo_core.DriverCapabilities {
+            can_read: true, can_write: true, random_access: true, streaming: true
+            supports_metadata: true, supports_crs: true, supports_compression: true
+            thread_safe_read: true, is_native: true
+        }
+    })
+    out.push(geo_core.DriverDescriptor {
+        short_name: "COG"
+        long_name: "Cloud Optimized GeoTIFF (Tiled Overviews + IFDs-First)"
+        extensions: ["cog.tif", "tif"]
+        capabilities: geo_core.DriverCapabilities {
+            can_read: true, can_write: true, random_access: true, streaming: true
+            supports_metadata: true, supports_crs: true, supports_compression: true
+            thread_safe_read: true, is_native: true
         }
     })
     out.push(geo_core.DriverDescriptor {
@@ -68,15 +76,19 @@ pub fn list_drivers() -> Vec<geo_core.DriverDescriptor> {
         long_name: "RFC 7946 GeoJSON"
         extensions: ["geojson", "json"]
         capabilities: geo_core.DriverCapabilities {
-            can_read: true
-            can_write: true
-            random_access: false
-            streaming: true
-            supports_metadata: true
-            supports_crs: true
-            supports_compression: false
-            thread_safe_read: true
-            is_native: true
+            can_read: true, can_write: true, random_access: false, streaming: true
+            supports_metadata: true, supports_crs: true, supports_compression: false
+            thread_safe_read: true, is_native: true
+        }
+    })
+    out.push(geo_core.DriverDescriptor {
+        short_name: "GeoJSONSeq"
+        long_name: "RFC 8142 GeoJSON Text Sequences"
+        extensions: ["geojsonl", "ndjson"]
+        capabilities: geo_core.DriverCapabilities {
+            can_read: true, can_write: true, random_access: false, streaming: true
+            supports_metadata: true, supports_crs: true, supports_compression: false
+            thread_safe_read: true, is_native: true
         }
     })
     out.push(geo_core.DriverDescriptor {
@@ -84,15 +96,9 @@ pub fn list_drivers() -> Vec<geo_core.DriverDescriptor> {
         long_name: "OGC Well-Known Text"
         extensions: ["wkt"]
         capabilities: geo_core.DriverCapabilities {
-            can_read: true
-            can_write: true
-            random_access: false
-            streaming: false
-            supports_metadata: false
-            supports_crs: false
-            supports_compression: false
-            thread_safe_read: true
-            is_native: true
+            can_read: true, can_write: true, random_access: false, streaming: false
+            supports_metadata: false, supports_crs: false, supports_compression: false
+            thread_safe_read: true, is_native: true
         }
     })
     out.push(geo_core.DriverDescriptor {
@@ -100,15 +106,9 @@ pub fn list_drivers() -> Vec<geo_core.DriverDescriptor> {
         long_name: "ISO/OGC Well-Known Binary"
         extensions: ["wkb"]
         capabilities: geo_core.DriverCapabilities {
-            can_read: true
-            can_write: true
-            random_access: true
-            streaming: false
-            supports_metadata: false
-            supports_crs: false
-            supports_compression: false
-            thread_safe_read: true
-            is_native: true
+            can_read: true, can_write: true, random_access: true, streaming: false
+            supports_metadata: false, supports_crs: false, supports_compression: false
+            thread_safe_read: true, is_native: true
         }
     })
     out.push(geo_core.DriverDescriptor {
@@ -116,15 +116,39 @@ pub fn list_drivers() -> Vec<geo_core.DriverDescriptor> {
         long_name: "Spatial Comma-Separated Values (RFC 4180)"
         extensions: ["csv"]
         capabilities: geo_core.DriverCapabilities {
-            can_read: true
-            can_write: true
-            random_access: false
-            streaming: true
-            supports_metadata: false
-            supports_crs: false
-            supports_compression: false
-            thread_safe_read: true
-            is_native: true
+            can_read: true, can_write: true, random_access: false, streaming: true
+            supports_metadata: false, supports_crs: false, supports_compression: false
+            thread_safe_read: true, is_native: true
+        }
+    })
+    out.push(geo_core.DriverDescriptor {
+        short_name: "ESRI Shapefile"
+        long_name: "ESRI Shapefile (.shp/.shx/.dbf)"
+        extensions: ["shp"]
+        capabilities: geo_core.DriverCapabilities {
+            can_read: true, can_write: true, random_access: true, streaming: false
+            supports_metadata: false, supports_crs: false, supports_compression: false
+            thread_safe_read: true, is_native: true
+        }
+    })
+    out.push(geo_core.DriverDescriptor {
+        short_name: "GPX"
+        long_name: "GPS Exchange Format 1.1"
+        extensions: ["gpx"]
+        capabilities: geo_core.DriverCapabilities {
+            can_read: true, can_write: true, random_access: false, streaming: true
+            supports_metadata: false, supports_crs: true, supports_compression: false
+            thread_safe_read: true, is_native: true
+        }
+    })
+    out.push(geo_core.DriverDescriptor {
+        short_name: "KML"
+        long_name: "OGC Keyhole Markup Language 2.2"
+        extensions: ["kml"]
+        capabilities: geo_core.DriverCapabilities {
+            can_read: false, can_write: true, random_access: false, streaming: true
+            supports_metadata: false, supports_crs: true, supports_compression: false
+            thread_safe_read: true, is_native: true
         }
     })
     out
@@ -143,10 +167,18 @@ pub fn find_driver(short_name: str) -> Option<geo_core.DriverDescriptor> {
 /// Detects format from leading magic bytes without inspecting file extensions.
 pub fn detect_driver_bytes(magic: [u8]) -> Option<DriverId> {
     if magic.len() >= 4 {
+        let is_le_big = magic[0] == 'I' && magic[1] == 'I' && magic[2] == 43 && magic[3] == 0
+        let is_be_big = magic[0] == 'M' && magic[1] == 'M' && magic[2] == 0 && magic[3] == 43
+        if is_le_big || is_be_big {
+            return .Some(.BigTiff)
+        }
         let is_le_tiff = magic[0] == 'I' && magic[1] == 'I' && magic[2] == 42 && magic[3] == 0
         let is_be_tiff = magic[0] == 'M' && magic[1] == 'M' && magic[2] == 0 && magic[3] == 42
         if is_le_tiff || is_be_tiff {
             return .Some(.GeoTiff)
+        }
+        if magic[0] == 0 && magic[1] == 0 && magic[2] == 0x27 && magic[3] == 0x0A {
+            return .Some(.Shapefile)
         }
     }
     if magic.len() >= 5 {
@@ -164,18 +196,28 @@ pub fn detect_driver_bytes(magic: [u8]) -> Option<DriverId> {
 /// Detects format from file path extension (case-insensitive).
 pub fn detect_driver_path(path: str) -> Option<DriverId> {
     let lower = std.text.ascii_lower_str(path)
-    if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+    if lower.ends_with(".btf") {
+        .Some(.BigTiff)
+    } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
         .Some(.GeoTiff)
     } else if lower.ends_with(".asc") || lower.ends_with(".grd") {
         .Some(.AsciiGrid)
     } else if lower.ends_with(".geojson") || lower.ends_with(".json") {
         .Some(.GeoJson)
+    } else if lower.ends_with(".geojsonl") || lower.ends_with(".ndjson") {
+        .Some(.GeoJsonSeq)
     } else if lower.ends_with(".wkt") {
         .Some(.Wkt)
     } else if lower.ends_with(".wkb") {
         .Some(.Wkb)
     } else if lower.ends_with(".csv") {
         .Some(.Csv)
+    } else if lower.ends_with(".shp") {
+        .Some(.Shapefile)
+    } else if lower.ends_with(".gpx") {
+        .Some(.Gpx)
+    } else if lower.ends_with(".kml") {
+        .Some(.Kml)
     } else {
         .None
     }
