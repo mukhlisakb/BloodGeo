@@ -1,6 +1,6 @@
 [package]
 name = "bloodgeo-sys"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 description = "Safe Rust FFI bindings to BloodGeo's native C ABI"
 license = "MIT OR Apache-2.0"

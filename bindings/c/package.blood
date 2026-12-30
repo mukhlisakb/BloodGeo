@@ -1,6 +1,6 @@
 Package {
     name: "bloodgeo_capi"
-    version: "0.1.12"
+    version: "0.1.13"
     caps: []
     ffi: Ffi {
         symbols: ["bloodgeo_*"]

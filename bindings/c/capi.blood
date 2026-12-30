@@ -16,7 +16,7 @@ pub struct BloodGeoCoord2D {
 /// Returns BloodGeo C ABI version packed as `(major << 16) | (minor << 8) | patch`.
 @export("bloodgeo_abi_version")
 pub fn abi_version() -> u32 {
-    (0u32 << 16) | (1u32 << 8) | 12u32
+    (0u32 << 16) | (1u32 << 8) | 13u32
 }
 
 /// Transforms a 2D point from `src_epsg` to `dst_epsg` using BloodGeo's native CRS engine.
@@ -71,7 +71,7 @@ pub fn capi_hilbert_xy_to_d(order: u32, x: u32, y: u32) -> u64 {
 }
 
 test "C ABI exported functions execute cleanly" {
-    assert abi_version() == 268
+    assert abi_version() == 269
     let p = transform_epsg_point(4326, 32748, 106.8456, -6.2088)
     assert p.status == 0 && (p.x - 704207.168856).abs() < 1e-3
     let d = geodesic_distance_wgs84(0.0, 0.0, 1.0, 0.0)

@@ -1,6 +1,6 @@
 namespace geo_cli
 
-pub const VERSION: str = "0.1.12"
+pub const VERSION: str = "0.1.13"
 
 // ============================================================================
 // Typed CLI JSON Output DTOs (@derive(std.Json))
